@@ -17,7 +17,7 @@
 
 ## 程序与文件
 
-Windows 单文件便携版随 GitHub Release 提供 SHA-256 校验文件。包内容核对包括运行源码、资源、依赖与 PDF.js 引擎。发行文件没有 Authenticode 签名。
+Windows 单文件便携版使用 Electron 44.12.0，并随 GitHub Release 提供 SHA-256 校验文件。构建工具的 tar 依赖更新到 8.0.5。包内容核对包括运行源码、资源、依赖与 PDF.js 引擎。发行文件没有 Authenticode 签名。
 
 项目清理删除了重复 EXE、旧解包目录和可重建测试缓存，保留论文原稿、译文、配置与代表性验收记录。
 
