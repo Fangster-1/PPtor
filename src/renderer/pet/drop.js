@@ -1,14 +1,5 @@
 'use strict';
 
-/* 投喂入口：拖放 / 粘贴 / 去重对话框 / 非 PDF 捉弄 / 未配 Key 拦截 */
-
-/** 拖入统一入口：先按译文库索引识别，再把未登记的 PDF 作为翻译源。
- *
- * PDF 也必须先 matchLibrary，因为导出的译文 PDF 仍然是 PDF；命中的
- * PDF / DOCX / HTML / Markdown 直接读回问答，只有未命中的 PDF 才翻译。
- */
-const LIBRARY_DROP_EXTS = new Set(['.pdf', '.docx', '.html', '.htm', '.md', '.markdown']);
-
 function onDragEnter(e) {
   e.preventDefault();
   state.dragDepth += 1;
@@ -48,7 +39,7 @@ function onDrop(e) {
     try {
       p = api.getFilePath(file);
     } catch {
-      /* 回退 */
+
     }
     if (!p) {
       const uri = (e.dataTransfer.getData('text/uri-list') || '').split(/\r?\n/)[0];
@@ -56,7 +47,7 @@ function onDrop(e) {
         try {
           p = decodeURIComponent(new URL(uri).pathname).replace(/^\//, '').replace(/\//g, '\\');
         } catch {
-          /* ignore */
+
         }
       }
     }
@@ -70,75 +61,35 @@ function onDrop(e) {
 
 async function handleDroppedPaths(paths) {
   const unique = [...new Set((paths || []).filter(Boolean))];
-  // 文件夹拖入：明确提示请拖入 PDF 文件，而不是“未知格式”
-  const noExt = unique.filter((p) => !pathExtension(p));
-  if (noExt.length && !unique.some((p) => LIBRARY_DROP_EXTS.has(pathExtension(p)))) {
-    say('请把 PDF 文件拖给我，文件夹我吃不下。', 5000);
-    return;
-  }
+  const pdfs = unique.filter((p) => pathExtension(p) === '.pdf');
+  const unsupported = unique.filter((p) => pathExtension(p) !== '.pdf');
+
   if (state.busy) {
-    // 忙时排队：暂存，当前任务完成后自动开工，不再直接拒绝丢任务
-    state.pendingQueue.push(unique);
-    say(`我还在嚼上一波呢，已排队（第 ${state.pendingQueue.length} 位），完成后自动开工。`, 5000);
+    if (pdfs.length) void startTranslate(pdfs, false);
     return;
   }
 
-  const candidates = unique.filter((p) => LIBRARY_DROP_EXTS.has(pathExtension(p)));
-  const unsupported = unique.filter((p) => !LIBRARY_DROP_EXTS.has(pathExtension(p)));
-  if (!candidates.length) {
+  if (!pdfs.length) {
+    const noExt = unsupported.filter((p) => !pathExtension(p));
+    if (noExt.length) {
+      say('请把 PDF 文件拖给我，文件夹我吃不下。', 5000);
+      return;
+    }
     if (unsupported.length) teaseNonPdf(unsupported[0]);
     return;
   }
 
-  const checked = await Promise.all(candidates.map(async (file) => {
-    let hit = null;
-    try {
-      hit = await api.matchLibrary(file);
-    } catch {
-      /* 索查询失败时按未命中处理；未命中的 PDF 仍可翻译 */
-    }
-    return { file, hit, ext: pathExtension(file) };
-  }));
-
-  const matched = checked.filter((x) => x.hit);
-  const sourcePdfs = checked.filter((x) => !x.hit && x.ext === '.pdf').map((x) => x.file);
-  const unknownDocs = checked.filter((x) => !x.hit && x.ext !== '.pdf');
-
-  if (matched.length) {
-    // 命中的译文直接按文件走 bundle/索引回读（平铺库下不再按目录扫描）
-    const r = await api.qaLoadDoc({ files: matched.map((x) => x.file) });
-    if (r && r.ok) {
-      setAnim('jumping', { source: 'task', restart: true });
-      const title = matched.length === 1
-        ? `认出这是《${(matched[0].hit.work && matched[0].hit.work.title) || basename(matched[0].file)}》的译文`
-        : `认出 ${matched.length} 份已登记译文`;
-      const edited = matched.some((x) => x.hit.modified);
-      say(`${title}${edited ? '（部分内容改过）' : ''}。我读完了，在聊天窗里随便问～`, 5000);
-      void api.chatToggle().catch(() => {});
-    } else {
-      say((r && r.message) || '没能读到这份译文', 4000);
-    }
-  }
-
-  // 命中的译文不会再次翻译；所有未命中 PDF 仍按原顺序成批处理。
-  if (sourcePdfs.length) handleFiles(sourcePdfs);
-
-  if (unknownDocs.length && !matched.length && !sourcePdfs.length) {
-    teaseNonPdf(unknownDocs[0].file);
-  }
+  handleFiles(pdfs);
 }
 
-// 兼容旧调用点和自动化探针。
 function handleNonPdfDrop(paths) {
   return handleDroppedPaths(paths);
 }
 
-/* ---------------------------- 吃到非 PDF 的捉弄 ---------------------------- */
-
 const JUNK_REPLIES = [
-  '{name}\n\n我嚼了一下……这是 {ext}，既不是论文也不是译文。硌牙。（吐出来）',
+  '{name}\n\n我嚼了一下……这是 {ext}，不是 PDF。硌牙。（吐出来）',
   '{name}\n\n呸。我要的是论文 PDF，你给我 {ext}。退给你。',
-  '{name}\n\n（咔嚓）（沉默）……这个不能吃，还你。我只消化英文论文，或我自己译出的译文。',
+  '{name}\n\n（咔嚓）（沉默）……这个不能吃，还你。我只消化论文 PDF。',
   '{name}\n\n尝出来了，是 {ext}。我挑食，谢谢。'
 ];
 
@@ -155,7 +106,6 @@ function teaseNonPdf(filePath) {
   const tpl = JUNK_REPLIES[Math.floor(Math.random() * JUNK_REPLIES.length)];
   const text = tpl.replace('{name}', name).replace('{ext}', ext);
 
-  // 演出：张嘴 → 咀嚼 → 嫌弃 → 吐出来
   setAnim('waving', { restart: true });
   say('唔…这是什么味道？', 900);
 
@@ -196,8 +146,7 @@ function teaseNonPdf(filePath) {
 }
 
 async function onPaste(e) {
-  // 气泡里只要有输入框（配置表单），Ctrl+V 就归输入框所有。
-  // 只看事件目标不够：焦点可能落在按钮或气泡上，那样仍会触发「喂 PDF」把表单冲掉。
+
   const bubbleEl = document.getElementById('bubble');
   if (bubbleEl && !bubbleEl.classList.contains('is-hidden') && bubbleEl.querySelector('input, textarea')) {
     return;
@@ -229,13 +178,12 @@ function complain(message) {
   }, 4300);
 }
 
-/** 没配 Key：拦下这批文件，引导去配置；配好后自动接着翻 */
 function promptSetup(files) {
   state.pendingFiles = files && files.length ? [...files] : null;
   setAnim('waving', { restart: true });
   showForm({
     title: '还没配翻译模型',
-    text: '翻译和问答需要大模型 API Key。配好就接着翻这几篇。',
+    text: '翻译需要大模型 API Key。配好就接着翻这几篇。',
     fields: [],
     submitLabel: '现在配置',
     onSubmit: () => wizardTranslate(false),
@@ -246,12 +194,10 @@ function promptSetup(files) {
   });
 }
 
-/** 统一入口：先查重，再决定怎么翻 */
 async function handleFiles(files) {
   dismissOnboardingNotice();
   if (state.busy) {
-    state.pendingQueue.push([...new Set(files)]);
-    say(`我还在嚼上一波呢，已排队（第 ${state.pendingQueue.length} 位），完成后自动开工。`, 5000);
+    void startTranslate([...new Set(files)], false);
     return;
   }
 
@@ -266,7 +212,7 @@ async function handleFiles(files) {
   try {
     checks = await api.checkRegistry(unique);
   } catch {
-    /* 查重失败就直接翻 */
+
   }
 
   const dup = checks.filter((c) => c.translated);
@@ -290,8 +236,11 @@ function formatLabelName(fmt) {
 }
 
 function showDupDialog(all, dup, fresh) {
+  const incomplete = dup.filter(d => d.failedSegments > 0);
   const outputsDeletedList = dup.filter((d) => d.outputsDeleted && d.hasBundle);
   const canReExport = dup.filter((d) => !d.outputsDeleted && Array.isArray(d.missingFormats) && d.missingFormats.length > 0 && d.hasBundle);
+  const needsRetypeset = dup.filter((d) => d.needsRetypeset && d.canRetypeset);
+  const cannotRetypeset = dup.filter((d) => d.needsRetypeset && !d.canRetypeset);
 
   const lines = [];
   for (const d of dup) {
@@ -317,12 +266,31 @@ function showDupDialog(all, dup, fresh) {
     const missingText = allMissing.map(formatLabelName).join('、');
     lines.push(`检测到勾选了新格式【${missingText}】，可直接使用已有译文极速导出，无需重新翻译。`);
   }
+  if (needsRetypeset.length > 0) {
+    lines.push('检测到输出内容已修改，可使用已有译文按新设置重新排版（0 Token，不重新翻译）。');
+  }
+  if (cannotRetypeset.length > 0) {
+    lines.push('旧版快照缺少新内容模式所需的数据；这部分如需切换单语/双语，必须强行重翻一次。');
+  }
 
   if (fresh.length) lines.push(`另有 ${fresh.length} 篇新论文。`);
+  if (incomplete.length) lines.push(`有 ${incomplete.length} 篇仍含未译内容。补译会重新解析论文并复用通过检查的翻译缓存，只有未命中的段落需要调用模型。`);
 
   const actions = [];
 
-  if (outputsDeletedList.length > 0) {
+  if (incomplete.length) actions.push({
+    label: `补译未完成的 ${incomplete.length} 篇`,
+    variant: 'primary',
+    onClick: () => startTranslate(incomplete.map(d => d.file), false, false, true)
+  });
+
+  if (needsRetypeset.length > 0) {
+    actions.push({
+      label: '按新设置重新排版（0 Token）',
+      variant: 'primary',
+      onClick: () => startTranslate(needsRetypeset.map((d) => d.file), false, true)
+    });
+  } else if (outputsDeletedList.length > 0) {
     actions.push({
       label: '重新生成译文文档（无需重翻）',
       variant: 'primary',
@@ -357,7 +325,6 @@ function showDupDialog(all, dup, fresh) {
     label: outputsDeletedList.length > 0 ? '重新翻译' : '强行重翻',
     onClick: () => startTranslate(all, true)
   });
-  actions.push({ label: '论文问答…', onClick: () => qaOpenFromRecords(dup) });
   if (outputsDeletedList.length > 0 || canReExport.length > 0 || fresh.length) {
     actions.push({
       label: '关闭',
@@ -368,7 +335,9 @@ function showDupDialog(all, dup, fresh) {
     });
   }
 
-  const title = outputsDeletedList.length > 0
+  const title = needsRetypeset.length > 0
+    ? '检测到新的输出设置'
+    : outputsDeletedList.length > 0
     ? '译文已被删除（可免重翻恢复）'
     : (canReExport.length > 0 ? '检测到新输出格式' : '这篇我翻过了');
 
@@ -377,22 +346,4 @@ function showDupDialog(all, dup, fresh) {
     texts: lines,
     actions
   });
-}
-
-/** 从「已翻译过」的记录直接进入问答：按原文件 bundle 回读译文后打开聊天窗 */
-async function qaOpenFromRecords(dup) {
-  const files = dup.map((d) => d.file).filter(Boolean);
-  if (!files.length) {
-    say('记录里没有原文信息，请在聊天窗里「添加文档」。', 4500);
-    return;
-  }
-
-  const r = await api.qaLoadDoc({ files });
-  if (!r.ok) {
-    say(r.message || '没能读到译文文件', 4500);
-    return;
-  }
-
-  hideBubble();
-  void api.chatToggle().catch(() => {});
 }

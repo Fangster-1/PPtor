@@ -1,10 +1,7 @@
 'use strict';
 
-/* 气泡组件：对话 / 表单 / 确认问询 / 进度卡的唯一渲染出口 */
-
 let bubbleToken = 0;
 
-/** 气泡或菜单栏(交互界面)是否可见 */
 function overlayVisible() {
   const b = $('bubble');
   const m = $('menuPanel');
@@ -68,7 +65,7 @@ function renderBubble({ title = '', texts = [], actions = [], hideProgress = tru
 
 function say(text, timeout) {
   if (state.busy) {
-    // 任务期间的提示只能进入进度区，不能销毁确认气泡或覆盖任务动画。
+
     if (!state.task.waiting) {
       state.task.message = String(text || '');
       showProgress(state.task.progress, state.task.message);
@@ -79,7 +76,7 @@ function say(text, timeout) {
   const mine = bubbleToken;
   renderBubble({ texts: [text] });
   if (timeout) {
-    // 错误类提示不自动消失，普通提示至少 5s，照顾阅读障碍用户
+
     const isError = /失败|错误|无法|不能|异常/.test(String(text || ''));
     const delay = isError ? 0 : Math.max(timeout || 0, 5000);
     if (delay > 0) {
@@ -128,6 +125,11 @@ function showForm({ title, text, fields = [], submitLabel = '确定', link = nul
         if (opt.value === f.value) o.selected = true;
         input.appendChild(o);
       }
+      if (typeof f.onChange === 'function') {
+        input.addEventListener('change', (e) => {
+          f.onChange(e.target.value, inputs);
+        });
+      }
     } else {
       input = document.createElement('input');
       input.type = f.type || 'text';
@@ -135,6 +137,11 @@ function showForm({ title, text, fields = [], submitLabel = '确定', link = nul
       if (f.placeholder) input.placeholder = f.placeholder;
       input.autocomplete = 'off';
       input.spellcheck = false;
+      if (typeof f.onChange === 'function') {
+        input.addEventListener('input', (e) => {
+          f.onChange(e.target.value, inputs);
+        });
+      }
     }
 
     wrap.appendChild(input);
@@ -142,8 +149,7 @@ function showForm({ title, text, fields = [], submitLabel = '确定', link = nul
     inputs[f.key] = input;
   }
 
-  /* 外链按钮：直达 Key / Token 申请页 */
-  if (link && link.url) {
+if (link && link.url) {
     const a = document.createElement('button');
     a.type = 'button';
     a.className = 'link-btn';
@@ -187,9 +193,13 @@ function showForm({ title, text, fields = [], submitLabel = '确定', link = nul
 
   showBubble();
 
-  // 自动聚焦第一个输入框，省一次点击
   const first = Object.values(inputs)[0];
-  if (first && first.focus) setTimeout(() => first.focus(), 60);
+  if (first && first.focus) {
+    setTimeout(() => {
+      first.focus();
+      if (typeof first.select === 'function') first.select();
+    }, 60);
+  }
 
   return inputs;
 }
@@ -211,7 +221,7 @@ function showProgress(percent, text, { keepBubble = false } = {}) {
 }
 
 function refreshDialogPlacement() {
-  try { api.petBounds?.().then(updateDialogPlacement).catch(() => {}); } catch { /* ignore */ }
+  try { api.petBounds?.().then(updateDialogPlacement).catch(() => {}); } catch {              }
 }
 
 function hideProgress() {
@@ -219,14 +229,13 @@ function hideProgress() {
   $('progress').classList.remove('has-prompt', 'is-cancelling');
 }
 
-/** 主进程抛来的确认问题（目前用于「疑似非英文文献」），Esc 不可丢弃，可点进度条召回 */
-function showAsk({ message, options }) {
+function showAsk({ message, options, askId }) {
   const list = Array.isArray(options) && options.length ? options : [{ value: 'ok', label: '知道了' }];
   const first = list[0];
   const second = list[1];
 
   state.askOpen = true;
-  state.lastAsk = { message, options };
+  state.lastAsk = { message, options, askId };
   if (state.busy) {
     state.task.waiting = true;
     state.task.phase = 'waiting';
@@ -250,7 +259,7 @@ function showAsk({ message, options }) {
           if (state.busy) restoreTaskProgress();
           hideBubble();
           state.lastAsk = null;
-          api.answer(first.value);
+          api.answer({ askId, value: first.value });
         }
       },
       {
@@ -260,7 +269,7 @@ function showAsk({ message, options }) {
           if (state.busy) restoreTaskProgress();
           hideBubble();
           state.lastAsk = null;
-          api.answer(second ? second.value : first.value);
+          api.answer({ askId, value: second ? second.value : first.value });
         }
       }
     ],

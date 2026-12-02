@@ -24,6 +24,7 @@ if (-not $proc.WaitForExit(120000)) {
   throw 'Native smoke exceeded 120 seconds.'
 }
 if (-not (Test-Path -LiteralPath $reportPath)) { throw "Native smoke produced no report; exit code $($proc.ExitCode). See stderr.log." }
-$report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
-if (-not $report.ok -or $proc.ExitCode -ne 0) { throw "Native smoke failed; exit code $($proc.ExitCode). See report.json." }
+$report = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+# 便携启动器可能不返回退出码，必须同时检查验收报告。
+if (-not $report.ok -or ($null -ne $proc.ExitCode -and $proc.ExitCode -ne 0)) { throw "Native smoke failed; exit code $($proc.ExitCode). See report.json." }
 [pscustomobject]@{ Executable = $exePath; Version = $report.version; Packaged = $report.packaged; Checks = $report.checks.Count; RendererReadyMs = $report.metrics.rendererReadyUptimeMs; Output = $outPath } | Format-List

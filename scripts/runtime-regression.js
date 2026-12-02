@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
@@ -14,16 +15,13 @@ const runtimeFiles = [
   'src/main/ipc/broadcast.js',
   'src/main/ipc/ask-gateway.js',
   'src/main/ipc/job-manager.js',
-  'src/main/ipc/qa-sessions.js',
-  'src/main/ipc/doc-loader.js',
   'src/main/config.js',
   'src/main/menu.js',
   'src/main/preload.js',
-  'src/main/chat/window.js',
-  'src/main/assets/tray-dot.js',
+  'src/main/tray-dot.js',
+  'src/main/tray.js',
   'src/main/pet/window.js',
   'src/main/core/pipeline.js',
-  'src/main/core/library.js',
   'src/main/core/registry.js',
   'src/main/core/bundles.js',
   'src/main/core/extract.js',
@@ -33,7 +31,6 @@ const runtimeFiles = [
   'src/main/core/parser.js',
   'src/main/core/async.js',
   'src/main/core/context.js',
-  'src/main/core/qa.js',
   'src/main/paths.js'
 ];
 
@@ -70,11 +67,11 @@ check('connectivity starts only after renderer-ready handshake and shares the ma
   assert.match(mainSource, /setTimeout\(startConnectivityChecks, 8000\)/);
   assert.match(ipcSource, /connectivity:rendererReady/);
   assert.match(preloadSource, /connectivityReady/);
-  assert.match(mainSource, /runCheck: \(\) => checkConnectivity\(getConfig\(\)\.translate\)/);
-  // 连通性状态机工厂化后，防旧请求覆盖新状态的序号守卫在 tracker 闭包内
+  assert.match(mainSource, /runCheck: \(opts\) => getConfig\(\)\.translate\.multimodal === true/);
+  assert.match(mainSource, /assertVisionCapability\(getConfig\(\)\.translate\)\.then\(\(\) => \(\{ ok: true \}\)\)/);
+  assert.match(mainSource, /checkConnectivity\(getConfig\(\)\.translate, opts\)/);
   assert.match(mainSource, /createConnectivityTracker/);
   assert.match(mainSource, /myId !== requestId/);
-  assert.match(mainSource, /currentRequestId/);
   assert.match(mainSource, /getConnectivityStatus/);
   assert.match(ipcSource, /testModelConnectivity\(\{ force: true \}\)/);
   assert.match(mainSource, /testModelConnectivity: \(options\) => controller\.testModelConnectivity\(options\)/);
@@ -87,7 +84,6 @@ check('pipeline guards missing PDF output', () => {
 check('pipeline has atomic staging commit (flat library output)', () => {
   assert.match(pipelineSource, /pptor-\$\{process\.pid\}/);
   assert.match(pipelineSource, /commitStagedFiles/);
-  // 平铺输出：暂存目录里的产物逐个原子 rename 到译文库根目录，不再建「标题」子目录
   assert.match(pipelineSource, /path\.join\(libraryDir, path\.basename\(file\.path\)\)/);
   assert.doesNotMatch(pipelineSource, /path\.join\(libraryDir, baseName\)\s*;?\s*\/\/ 子目录/);
 });
@@ -110,11 +106,6 @@ check('pipeline reports preflight record checking with a deadline', () => {
   assert.match(pipelineSource, /stage: 'prepare', percent: 50, message: '正在检查翻译记录/);
   assert.match(pipelineSource, /读取文件「\$\{fileName\}」的翻译记录/);
 });
-check('library exposes an asynchronous match path for dragged files', () => {
-  const library = require(path.join(projectRoot, 'src/main/core/library.js'));
-  assert.equal(typeof library.matchAsync, 'function');
-});
-
 (async () => {
   const temp = await fsp.mkdtemp(path.join(os.tmpdir(), 'pptor-runtime-'));
   try {
@@ -149,35 +140,84 @@ check('library exposes an asynchronous match path for dragged files', () => {
       await assert.rejects(pending, /已取消/);
     });
 
-    const library = require(path.join(projectRoot, 'src/main/core/library.js'));
-    const root = path.join(temp, 'library');
-    const work = path.join(root, '中文标题');
-    await fsp.mkdir(work, { recursive: true });
-    // 模拟 PDF-only 译文库：问答语料仍应能通过登记的二进制产物恢复。
-    const pdf = path.join(work, '中文标题.pdf');
-    await fsp.writeFile(pdf, Buffer.from('%PDF-1.7\ntranslated'));
-    const src = path.join(temp, 'source.pdf');
-    await fsp.writeFile(src, 'pdf', 'utf8');
-
-    check('library writes internal index', () => {
-      const record = library.registerWork(root, {
-        title: '中文标题',
-        dirName: '中文标题',
-        source: { path: src, name: 'source.pdf' },
-        files: [{ path: pdf, name: '中文标题.pdf' }],
-        qaMarkdown: '# 译文\n\n![图](data:image/png;base64,QUJDRA==)\n\n正文'
+    await checkAsync('standalone selftest leaves caller config, registry, and cache untouched', async () => {
+      const sentinelRoot = path.join(temp, 'selftest-sentinel');
+      const sentinels = new Map([
+        [path.join(sentinelRoot, 'config', 'settings.json'), '{"sentinel":"settings"}\n'],
+        [path.join(sentinelRoot, 'config', 'translated.json'), '{"sentinel":"registry"}\n'],
+        [path.join(sentinelRoot, 'cache', 'translate-cache.json'), '{"sentinel":"translation-cache"}\n'],
+        [path.join(sentinelRoot, 'cache', 'translations', 'sentinel.bundle.gz'), 'synthetic bundle sentinel\n']
+      ]);
+      for (const [file, content] of sentinels) {
+        await fsp.mkdir(path.dirname(file), { recursive: true });
+        await fsp.writeFile(file, content, 'utf8');
+      }
+      const digest = async (file) => crypto.createHash('sha256').update(await fsp.readFile(file)).digest('hex');
+      const before = new Map(await Promise.all([...sentinels.keys()].map(async (file) => [file, await digest(file)])));
+      execFileSync(process.execPath, [path.join(projectRoot, 'scripts/selftest.js'), '--smoke'], {
+        cwd: projectRoot,
+        env: { ...process.env, PPTOR_DATA_DIR: sentinelRoot },
+        stdio: 'pipe',
+        timeout: 120000
       });
-      assert.ok(record.outputs.length === 1);
-      assert.equal(fs.existsSync(path.join(root, '_index.json')), false);
-      assert.equal(library.match(root, pdf).via, 'fingerprint');
-      assert.match(library.readQa(root, record), /\[内嵌图片\]/);
-      assert.doesNotMatch(library.readQa(root, record), /data:image/);
+      const after = new Map(await Promise.all([...sentinels.keys()].map(async (file) => [file, await digest(file)])));
+      assert.deepEqual(after, before, 'selftest wrote into the supplied data/cache root');
     });
 
     check('smoke isolation path is outside project output', () => {
       const smokePath = path.join(os.tmpdir(), 'pptor-smoke', String(process.pid));
       const projectPrefix = `${path.resolve(projectRoot).toLowerCase()}${path.sep}`;
       assert.equal(path.resolve(smokePath).toLowerCase().startsWith(projectPrefix), false);
+    });
+
+    check('paths isolates smoke data at module load and ignores the override during normal startup', () => {
+      const Module = require('node:module');
+      const pathsPath = path.join(projectRoot, 'src/main/paths.js');
+      const pathsId = require.resolve(pathsPath);
+      const originalLoad = Module._load;
+      const originalArgv = process.argv.slice();
+      const hadDataDir = Object.prototype.hasOwnProperty.call(process.env, 'PPTOR_DATA_DIR');
+      const originalDataDir = process.env.PPTOR_DATA_DIR;
+      const originalCache = require.cache[pathsId];
+      const app = { isPackaged: false, getPath() { throw new Error('isolated paths must not query Electron paths'); } };
+
+      const withFreshPaths = (extraArgs, dataDir, inspect) => {
+        try {
+          const argv = originalArgv.filter((arg) => arg !== '--smoke');
+          process.argv.splice(0, process.argv.length, ...argv, ...extraArgs);
+          process.env.PPTOR_DATA_DIR = dataDir;
+          delete require.cache[pathsId];
+          Module._load = function (request, parent, isMain) {
+            if (parent && parent.filename === pathsId && request === 'electron') return { app };
+            return originalLoad.call(this, request, parent, isMain);
+          };
+          inspect(require(pathsId));
+        } finally {
+          Module._load = originalLoad;
+          process.argv.splice(0, process.argv.length, ...originalArgv);
+          if (hadDataDir) process.env.PPTOR_DATA_DIR = originalDataDir;
+          else delete process.env.PPTOR_DATA_DIR;
+          delete require.cache[pathsId];
+          if (originalCache) require.cache[pathsId] = originalCache;
+        }
+      };
+
+      const smokeRoot = path.join(temp, 'smoke-data');
+      withFreshPaths(['--smoke'], smokeRoot, (paths) => {
+        assert.equal(paths.isSmoke(), true);
+        assert.equal(paths.root(), path.resolve(smokeRoot));
+        assert.equal(paths.configFile(), path.join(smokeRoot, 'config', 'settings.json'));
+        assert.equal(paths.cacheDir(), path.join(smokeRoot, 'cache'));
+        assert.equal(paths.dataFile('translated.json'), path.join(smokeRoot, 'config', 'translated.json'));
+        assert.ok(fs.existsSync(path.join(smokeRoot, 'config')));
+        assert.ok(fs.existsSync(path.join(smokeRoot, 'cache')));
+      });
+
+      const ordinaryRoot = path.join(temp, 'ignored-normal-data');
+      withFreshPaths([], ordinaryRoot, (paths) => {
+        assert.equal(paths.isSmoke(), false);
+        assert.notEqual(paths.root(), path.resolve(ordinaryRoot));
+      });
     });
 
     await checkAsync('pipeline removes failed PDF staging directory', async () => {
@@ -208,8 +248,7 @@ check('library exposes an asynchronous match path for dragged files', () => {
           uniqueDirName: () => '标题',
           uniqueBaseName: () => '标题'
         },
-        './registry': { markDone: async () => {}, lookup: async () => ({ translated: false }) },
-        './library': { registerWork: () => {} }
+        './registry': { markDone: async () => {}, lookup: async () => ({ translated: false }) }
       });
       Module._load = function (request, parent, isMain) {
         if (parent && parent.filename === pipelinePath) {
@@ -261,7 +300,6 @@ check('library exposes an asynchronous match path for dragged files', () => {
           } };
           if (request === './text') return { detectEnglishPaper: () => ({ isEnglish: true, cjkRatio: 0 }), extractTitle: () => '标题', uniqueDirName: () => '标题', uniqueBaseName: () => '标题' };
           if (request === './registry') return { markDone: async () => {}, lookup: async () => ({ translated: false }) };
-          if (request === './library') return { registerWork: () => {} };
         }
         return originalLoad.call(this, request, parent, isMain);
       };
@@ -289,7 +327,7 @@ check('library exposes an asynchronous match path for dragged files', () => {
       }
     });
 
-    await checkAsync('pipeline commits a complete paper into one child directory', async () => {
+    await checkAsync('pipeline commits a complete paper into the library root', async () => {
       const Module = require('node:module');
       const pipelinePath = path.join(projectRoot, 'src/main/core/pipeline.js');
       const originalLoad = Module._load;
@@ -315,7 +353,6 @@ check('library exposes an asynchronous match path for dragged files', () => {
           if (request === './registry') return {
             lookup: async () => ({ translated: false }), markDone: async () => {}, fingerprint: async () => ({ key: 'complete' }), saveBundle: async () => {}
           };
-          if (request === './library') return { registerWork: () => {} };
         }
         return originalLoad.call(this, request, parent, isMain);
       };
@@ -328,7 +365,6 @@ check('library exposes an asynchronous match path for dragged files', () => {
           config: { parser: {}, translate: { chunkTokens: 1200, model: 'test', targetLang: 'zh' }, output: { libraryDir, formats: ['md', 'html'], layout: 'generic', content: 'mono' } },
           report: () => {}, signal: { cancelled: false }
         });
-        // 平铺输出：产物直接落在译文库根目录，不再建「中文标题」子文件夹
         assert.equal(result.outDir, libraryDir);
         assert.deepEqual((await fsp.readdir(libraryDir)).sort(), ['中文标题.html', '中文标题.md']);
         assert.ok(result.files.every((file) => path.dirname(file.path) === libraryDir));
@@ -383,7 +419,7 @@ check('library exposes an asynchronous match path for dragged files', () => {
         encoding: 'utf8'
       });
       assert.deepEqual(JSON.parse(raw), { content: 'bilingual', formats: ['docx'] });
-      assert.equal(fs.existsSync(path.join(projectRoot, 'config', 'settings.json')), true);
+      assert.equal(fs.existsSync(path.join(isolated, 'config', 'settings.json')), true);
     });
 
     await checkAsync('config init avoids an unnecessary startup write', async () => {
@@ -392,7 +428,15 @@ check('library exposes an asynchronous match path for dragged files', () => {
       await fsp.mkdir(configDir, { recursive: true });
       const file = path.join(configDir, 'settings.json');
       const content = JSON.stringify({
-        translate: { targetLang: 'zh', apiKey: '', apiKeyEnc: 'already-encrypted' },
+        translate: {
+          targetLang: 'zh',
+          apiKey: '',
+          apiKeyEnc: 'already-encrypted',
+          modelLibraryVersion: 1,
+          activeModelId: 'deepseek',
+          modelProfiles: [{ id: 'deepseek', label: 'DeepSeek Flash', provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash', credentialId: 'credential-deepseek-main' }],
+          credentialsEnc: {}
+        },
         parser: { mode: 'cloud', mineruTokenEnc: 'already-encrypted' },
         output: { content: 'mono', formats: ['pdf'] }
       });
@@ -407,6 +451,59 @@ check('library exposes an asynchronous match path for dragged files', () => {
       const after = await fsp.stat(file);
       assert.equal(after.mtimeMs, before.mtimeMs);
       assert.equal(await fsp.readFile(file, 'utf8'), content);
+    });
+
+    await checkAsync('undecryptable credentials surface a re-enter hint', async () => {
+      const isolated = path.join(temp, 'config-decrypt-fail');
+      const configDir = path.join(isolated, 'config');
+      await fsp.mkdir(configDir, { recursive: true });
+      const file = path.join(configDir, 'settings.json');
+      const enc = Buffer.from('not-decryptable-on-this-machine').toString('base64');
+      await fsp.writeFile(file, JSON.stringify({
+        translate: {
+          targetLang: 'zh',
+          apiKey: '',
+          apiKeyEnc: enc,
+          modelLibraryVersion: 1,
+          activeModelId: 'deepseek',
+          modelProfiles: [{ id: 'deepseek', label: 'DeepSeek Flash', provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash', credentialId: 'credential-deepseek-main' }],
+          providerKeysEnc: { deepseek: enc },
+          credentialsEnc: { 'credential-deepseek-main': enc }
+        },
+        parser: { mode: 'cloud', mineruTokenEnc: enc },
+        output: { content: 'mono', formats: ['pdf'] }
+      }), 'utf8');
+      const probe = `
+        const c = require('./src/main/config');
+        c.initStore();
+        const out = {
+          status: c.getCredentialDecryptStatus(),
+          pub: c.publicConfig().credentialDecrypt
+        };
+        const { createJobManager } = require('./src/main/ipc/job-manager');
+        const m = createJobManager({ askViaPet: async () => 'skip', getCacheReady: async () => {}, getModelCatalog: () => null });
+        m.start({ files: ['x.pdf'] }).then(gate => {
+          out.gate = gate;
+          c.saveModelProfile({ id: 'deepseek', label: 'DeepSeek Flash', provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash', credentialId: 'credential-deepseek-main', activate: true }, 'new-key-123456');
+          out.afterSave = c.getCredentialDecryptStatus();
+          console.log('CRED_PROBE ' + JSON.stringify(out));
+        });
+      `;
+      const stdout = execFileSync(process.execPath, ['-e', probe, '--', '--smoke'], {
+        cwd: projectRoot,
+        env: { ...process.env, PPTOR_DATA_DIR: isolated },
+        stdio: 'pipe'
+      }).toString();
+      const line = stdout.split(/\r?\n/).find(l => l.startsWith('CRED_PROBE '));
+      assert.ok(line, 'probe prints result');
+      const out = JSON.parse(line.slice('CRED_PROBE '.length));
+      assert.equal(out.status.tokenFailed, true);
+      assert.equal(out.status.apiKeyFailed, true);
+      assert.equal(out.pub.tokenFailed, true);
+      assert.equal(out.pub.apiKeyFailed, true);
+      assert.equal(out.gate.code, 'NO_API_KEY');
+      assert.match(out.gate.message, /无法在本机解密/);
+      assert.equal(out.afterSave.apiKeyFailed, false, 're-entering a key clears the hint');
     });
 
     await checkAsync('translator aborts an in-flight request promptly', async () => {
@@ -458,7 +555,7 @@ check('library exposes an asynchronous match path for dragged files', () => {
           baseUrl: 'https://api.deepseek.com/v1', apiKey: 'test', model: 'deepseek-flash'
         });
         assert.equal(result.ok, true);
-        assert.equal(requestBody.model, 'deepseek-flash');
+        assert.equal(requestBody.model, 'deepseek-chat');
       } finally {
         global.fetch = oldFetch;
       }
@@ -573,6 +670,52 @@ check('library exposes an asynchronous match path for dragged files', () => {
       } finally {
         global.fetch = oldFetch;
       }
+    });
+
+    await checkAsync('model library CRUD and activation cycle', async () => {
+      const isolated = path.join(temp, 'config-model-library');
+      const source = [
+        "const c=require('./src/main/config');",
+        'c.initStore();',
+        'const list=c.listModelProfiles();',
+        "const mimoP=list.profiles.find(p=>p.provider==='mimo');",
+        "const act=c.activateModelProfile(mimoP.id);",
+        "const saved=c.saveModelProfile({label:'Custom Test',provider:'custom',baseUrl:'https://custom.test/v1',model:'custom-v1',apiKey:'test-secret-key'});",
+        'const listAfter=c.listModelProfiles();',
+        "const rm=c.removeModelProfile(saved.profile.id);",
+        'const cfg=c.getConfig();',
+        "process.stdout.write(JSON.stringify({list,act,saved,listAfter,rm,activeModel:cfg.translate.model,activeBaseUrl:cfg.translate.baseUrl}));"
+      ].join('');
+      const raw = execFileSync(process.execPath, ['-e', source, '--', '--smoke'], {
+        cwd: projectRoot,
+        env: { ...process.env, PPTOR_DATA_DIR: isolated },
+        encoding: 'utf8'
+      });
+      const data = JSON.parse(raw);
+
+      assert.ok(data.list.profiles.some(p => p.provider === 'deepseek'));
+      assert.ok(data.list.profiles.some(p => p.provider === 'zhipu'));
+      assert.ok(data.list.profiles.some(p => p.provider === 'mimo'));
+
+      assert.equal(data.act.ok, true);
+      assert.equal(data.activeModel, 'mimo-v2.6-flash');
+      assert.equal(data.activeBaseUrl, 'https://api.xiaomimimo.com/v1');
+
+      assert.equal(data.saved.ok, true);
+      assert.ok(data.listAfter.profiles.some(p => p.id === data.saved.profile.id));
+
+      assert.equal(data.rm.ok, true);
+    });
+
+    await checkAsync('translator resolves Xiaomi MiMo alias and verifies theme color tokens', async () => {
+      const translator = require(path.join(projectRoot, 'src/main/core/translator.js'));
+      assert.equal(translator.resolveModelAlias('mimo-2.6-flash'), 'mimo-v2.6-flash');
+      assert.equal(translator.resolveModelAlias('mimo-v2.6-flash'), 'mimo-v2.6-flash');
+      assert.equal(typeof translator.verifyModelCall, 'function');
+
+      const styleCss = await fsp.readFile(path.join(projectRoot, 'src/renderer/style.css'), 'utf8');
+      assert.match(styleCss, /--accent:\s*#515AAD;/i);
+      assert.doesNotMatch(styleCss, /#5b4dff/i);
     });
   } finally {
     await fsp.rm(temp, { recursive: true, force: true });

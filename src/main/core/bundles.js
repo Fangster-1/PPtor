@@ -1,22 +1,32 @@
 'use strict';
 
-/**
- * 成果快照存取（从 registry.js 拆出）：
- * 哈希寻址的 zlib 高压缩译文快照（${key}.bundle.gz），
- * 以及“快照被删但译文仍在 → 0 Token 补全”的自愈通道。
- */
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const { promisify } = require('node:util');
+const gzip = promisify(zlib.gzip);
+const gunzip = promisify(zlib.gunzip);
 
-const { dataFile, cacheDir } = require('../paths');
+const { cacheDir } = require('../paths');
 const {
   extractMarkdownFromHtml,
-  extractMarkdownFromDocx,
-  extractTextFromPdf
+  extractMarkdownFromDocx
 } = require('./extract');
 
 const MAX_BUNDLES = 200;
+const MAX_BUNDLE_BYTES = 256 * 1024 * 1024;
+let writeSequence = 0;
+
+function translationMeta(data = {}) {
+  return {
+    model: data.model || '',
+    multimodal: data.multimodal === true,
+    modelEndpoint: String(data.modelEndpoint || '').replace(/\/+$/, ''),
+    targetLang: data.targetLang || 'zh',
+    failedSegments: Number.isInteger(data.failedSegments) && data.failedSegments >= 0 ? data.failedSegments : 0,
+    parserWarnings: Array.isArray(data.parserWarnings) ? data.parserWarnings : []
+  };
+}
 
 function bundleDir() {
   const dir = path.join(cacheDir(), 'translations');
@@ -24,7 +34,7 @@ function bundleDir() {
     try {
       fs.mkdirSync(dir, { recursive: true });
     } catch {
-      /* ignore */
+
     }
   }
   return dir;
@@ -34,9 +44,6 @@ function bundleFilePath(key) {
   return path.join(bundleDir(), `${key}.bundle.gz`);
 }
 
-/**
- * 实时检测哈希压缩快照文件是否存在、大小和时间戳
- */
 function inspectBundleFile(key) {
   if (!key) return { exists: false, path: '', size: 0, mtime: 0 };
   const filePath = bundleFilePath(key);
@@ -48,7 +55,7 @@ function inspectBundleFile(key) {
       }
     }
   } catch {
-    /* ignore */
+
   }
   return { exists: false, path: filePath, size: 0, mtime: 0 };
 }
@@ -60,15 +67,49 @@ function normalizeFormat(format) {
   return f;
 }
 
+function normalizeOutputProfile(output = {}) {
+  return {
+    content: output.content === 'bilingual' ? 'bilingual' : 'mono',
+    renderMath: output.renderMath !== false
+  };
+}
+
+function bundleOutputProfile(bundle = {}) {
+  const inferredContent = bundle.content || (/^> \*\*\[译\]\*\*/m.test(String(bundle.embeddedMarkdown || '')) ? 'bilingual' : 'mono');
+  return normalizeOutputProfile({
+    content: inferredContent,
+    renderMath: bundle.renderMath
+  });
+}
+
+function outputProfileChanged(bundle, output) {
+  if (!bundle) return false;
+  const previous = bundleOutputProfile(bundle);
+  const next = normalizeOutputProfile(output);
+  return previous.content !== next.content || previous.renderMath !== next.renderMath;
+}
+
+function selectBundleMarkdown(bundle, content) {
+  if (!bundle) return '';
+  const desired = content === 'bilingual' ? 'bilingual' : 'mono';
+  if (desired === 'bilingual') {
+    if (bundle.bilingualEmbeddedMarkdown) return bundle.bilingualEmbeddedMarkdown;
+    if (bundleOutputProfile(bundle).content === 'bilingual') return bundle.embeddedMarkdown || '';
+    return '';
+  }
+  return bundle.monoEmbeddedMarkdown || bundle.translatedEmbeddedMarkdown ||
+    (bundleOutputProfile(bundle).content === 'mono' ? bundle.embeddedMarkdown : '') || '';
+}
+
 async function saveBundle(key, bundle) {
   if (!key || !bundle) return false;
   try {
     const dir = bundleDir();
     const filePath = bundleFilePath(key);
-    const tmpPath = path.join(dir, `.${key}.${process.pid}-${Date.now()}.tmp`);
+    const tmpPath = path.join(dir, `.${key}.${process.pid}-${++writeSequence}.tmp`);
 
     const payload = JSON.stringify({
-      version: 1,
+      version: 3,
       key,
       title: bundle.title || '',
       baseName: bundle.baseName || '',
@@ -76,19 +117,26 @@ async function saveBundle(key, bundle) {
       outDir: bundle.outDir || '',
       embeddedMarkdown: bundle.embeddedMarkdown || '',
       translatedMarkdown: bundle.translatedMarkdown || '',
+      monoEmbeddedMarkdown: bundle.monoEmbeddedMarkdown || '',
+      bilingualEmbeddedMarkdown: bundle.bilingualEmbeddedMarkdown || '',
       formats: Array.isArray(bundle.formats) ? bundle.formats.map(normalizeFormat) : [],
       files: Array.isArray(bundle.files) ? bundle.files : [],
-      model: bundle.model || '',
-      targetLang: bundle.targetLang || 'zh',
-      layout: bundle.layout || 'generic',
+      ...translationMeta(bundle),
+      content: bundle.content === 'bilingual' ? 'bilingual' : 'mono',
+      renderMath: bundle.renderMath !== false,
       at: Date.now()
     });
 
-    const compressed = zlib.gzipSync(Buffer.from(payload, 'utf8'), { level: 9 });
-    await fs.promises.writeFile(tmpPath, compressed);
-    await fs.promises.rename(tmpPath, filePath);
+    if (Buffer.byteLength(payload) > MAX_BUNDLE_BYTES) throw new Error('成果包内容超过 256 MB');
+    const compressed = await gzip(Buffer.from(payload, 'utf8'), { level: 6 });
+    try {
+      await fs.promises.writeFile(tmpPath, compressed);
+      await fs.promises.rename(tmpPath, filePath);
+    } catch (error) {
+      await fs.promises.unlink(tmpPath).catch(() => {});
+      throw error;
+    }
 
-    // 异步清理最旧快照
     cleanOldBundles().catch(() => {});
     return true;
   } catch (err) {
@@ -100,22 +148,21 @@ async function saveBundle(key, bundle) {
 async function getBundle(key, record) {
   if (!key) return null;
 
-  // 1. 优先读取哈希压缩快照文件（毫秒级解压）
   const filePath = bundleFilePath(key);
   try {
     if (fs.existsSync(filePath)) {
+      if (fs.statSync(filePath).size > MAX_BUNDLE_BYTES) throw new Error('成果包过大');
       const compressed = await fs.promises.readFile(filePath);
-      const raw = zlib.gunzipSync(compressed).toString('utf8');
+      const raw = (await gunzip(compressed, { maxOutputLength: MAX_BUNDLE_BYTES })).toString('utf8');
       const data = JSON.parse(raw);
       if (data && data.embeddedMarkdown) {
-        return data;
+        return { ...data, ...translationMeta({ ...record, ...data }) };
       }
     }
   } catch (err) {
     console.warn('[bundles] 读取成果压缩包失败：', err.message);
   }
 
-  // 2. 降级容错：如果用户清理了缓存或该记录为旧版本产物，尝试直接从输出目录读取同名 .md
   if (record && record.outDir && (record.baseName || record.title)) {
     try {
       const base = record.baseName || record.title;
@@ -133,15 +180,13 @@ async function getBundle(key, record) {
             translatedMarkdown: mdText,
             formats: record.formats || ['md'],
             files: record.files || [{ path: mdPath, name: path.basename(mdPath), format: 'md' }],
-            model: record.model || '',
-            targetLang: record.targetLang || 'zh',
-            layout: 'generic',
+            ...translationMeta(record),
             at: record.at || Date.now()
           };
         }
       }
     } catch {
-      /* ignore */
+
     }
   }
 
@@ -180,15 +225,10 @@ async function cleanOldBundles() {
       await fs.promises.unlink(item.path).catch(() => {});
     }
   } catch {
-    /* ignore */
+
   }
 }
 
-/**
- * 0 Token 补全机制：当哈希压缩快照被删除但译文文档仍在时，
- * 依次从本地内部影子索引、.md、.html、.docx、.pdf 中提取翻译内容，
- * 重新生成并写入 ${key}.bundle.gz，0 Token 消耗！
- */
 async function replenishBundle(key, record, inspectedOutputs) {
   if (!key || !record) return null;
   const existingFiles = inspectedOutputs?.existingFiles || [];
@@ -198,27 +238,6 @@ async function replenishBundle(key, record, inspectedOutputs) {
     let extractedText = '';
     const base = record.baseName || record.title || path.basename(record.file || '', path.extname(record.file || ''));
 
-    // 0. 优先检查本地内部索引中的 qaMarkdown 影子备份（100% 原始译文，0 Token）
-    //    影子文件路径公式与 library.qaPath 完全一致（此处按 record.outDir 作为库根，
-    //    兼容旧版“根目录平铺产物”的记录）。
-    if (record.outDir) {
-      try {
-        // 惰性 require：library → registry → bundles 存在模块环，运行期再加载安全。
-        const library = require('./library');
-        const keySource = record.dirName || record.title || record.baseName || base;
-        const shadowPath = library.qaPath(record.outDir, keySource);
-        if (fs.existsSync(shadowPath)) {
-          const shadow = await fs.promises.readFile(shadowPath, 'utf8');
-          if (shadow && shadow.trim()) {
-            extractedText = shadow.trim();
-          }
-        }
-      } catch {
-        /* ignore */
-      }
-    }
-
-    // 1. 优先读取同名或已存在的 .md 文件（保真度 100%，含 Base64 图片与完整公式）
     if (!extractedText) {
       const mdItem = existingFiles.find((f) => f.format === 'md' || (f.path && f.path.endsWith('.md')));
       if (mdItem && fs.existsSync(mdItem.path)) {
@@ -226,7 +245,6 @@ async function replenishBundle(key, record, inspectedOutputs) {
       }
     }
 
-    // 2. 次级读取同名或已存在的 .html 文件
     if (!extractedText) {
       const htmlItem = existingFiles.find((f) => f.format === 'html' || (f.path && f.path.endsWith('.html')));
       if (htmlItem && fs.existsSync(htmlItem.path)) {
@@ -235,21 +253,11 @@ async function replenishBundle(key, record, inspectedOutputs) {
       }
     }
 
-    // 3. 读取 .docx 文件（纯本地提取段落、标题、表格与内嵌媒体图片，0 Token）
     if (!extractedText) {
       const docxItem = existingFiles.find((f) => f.format === 'docx' || (f.path && f.path.endsWith('.docx')));
       if (docxItem && fs.existsSync(docxItem.path)) {
         const docxBuf = await fs.promises.readFile(docxItem.path);
         extractedText = extractMarkdownFromDocx(docxBuf);
-      }
-    }
-
-    // 4. 读取 .pdf 文件（纯本地解析文本流，0 Token）
-    if (!extractedText) {
-      const pdfItem = existingFiles.find((f) => f.format === 'pdf' || (f.path && f.path.endsWith('.pdf')));
-      if (pdfItem && fs.existsSync(pdfItem.path)) {
-        const pdfBuf = await fs.promises.readFile(pdfItem.path);
-        extractedText = extractTextFromPdf(pdfBuf);
       }
     }
 
@@ -264,9 +272,11 @@ async function replenishBundle(key, record, inspectedOutputs) {
       translatedMarkdown: extractedText,
       formats: inspectedOutputs.existingFormats || [],
       files: existingFiles,
-      model: record.model || '',
-      targetLang: record.targetLang || 'zh',
-      layout: record.layout || 'generic',
+      ...translationMeta(record),
+      content: record.content,
+      renderMath: record.renderMath,
+      failedSegments: record.failedSegments,
+      parserWarnings: record.parserWarnings || [],
       at: record.at || Date.now()
     };
 
@@ -282,10 +292,15 @@ async function replenishBundle(key, record, inspectedOutputs) {
 }
 
 module.exports = {
+  translationMeta,
   bundleDir,
   bundleFilePath,
   inspectBundleFile,
   normalizeFormat,
+  normalizeOutputProfile,
+  bundleOutputProfile,
+  outputProfileChanged,
+  selectBundleMarkdown,
   saveBundle,
   getBundle,
   updateBundle,

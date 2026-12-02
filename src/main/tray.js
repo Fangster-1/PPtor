@@ -1,28 +1,31 @@
 'use strict';
 
-/**
- * 系统托盘
- * 宠物被隐藏或误关时，托盘是回到应用的入口。
- */
+const path = require('node:path');
 const fs = require('node:fs');
 const { Tray, Menu, nativeImage } = require('electron');
 
-const { assetPath } = require('./paths');
-
 let tray = null;
 
-function loadIcon() {
-  const candidates = [assetPath('tray.png'), assetPath('icon.png')];
+function getTrayIcon() {
+  const candidates = [
+    path.join(__dirname, '..', '..', 'assets', 'tray.png'),
+    path.join(__dirname, '..', '..', 'build', 'icon.ico')
+  ];
   for (const p of candidates) {
-    if (!fs.existsSync(p)) continue;
-    const img = nativeImage.createFromPath(p);
-    if (!img.isEmpty()) return img.resize({ width: 16, height: 16 });
+    try {
+      if (fs.existsSync(p)) {
+        const img = nativeImage.createFromPath(p);
+        if (!img.isEmpty()) return img;
+      }
+    } catch {
+
+    }
   }
   return nativeImage.createEmpty();
 }
 
 function createTray(ctx) {
-  tray = new Tray(loadIcon());
+  tray = new Tray(getTrayIcon());
   tray.setToolTip('PPtor · 拖入 PDF 即可翻译 · 单击托盘召回宠物');
   tray.setContextMenu(Menu.buildFromTemplate(ctx.buildTrayMenu()));
   tray.on('click', () => ctx.onShowPet());
@@ -39,4 +42,4 @@ function getTray() {
   return tray;
 }
 
-module.exports = { createTray, refreshTray, getTray };
+module.exports = { createTray, refreshTray, getTray, getTrayIcon };

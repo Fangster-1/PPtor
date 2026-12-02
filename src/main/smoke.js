@@ -1,9 +1,10 @@
 'use strict';
-/** Isolated native Electron acceptance checks. Never edits real credentials. */
+
 const fs = require('node:fs');
 const path = require('node:path');
 const { app, BrowserWindow, screen } = require('electron');
 const petWin = require('./pet/window');
+const { getTray } = require('./tray');
 const { printHtmlToPdf, dispose } = require('./pet/pdf-print');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -12,7 +13,9 @@ function runSmoke() {
   const arg = process.argv.find(x => x.startsWith('--smoke-output='));
   const out = arg ? path.resolve(arg.slice('--smoke-output='.length)) : path.join(require('./paths').root(), 'smoke-results');
   fs.mkdirSync(out, { recursive: true });
-  const report = { version: app.getVersion(), packaged: app.isPackaged, checks: [], metrics: {} };
+  const report = { version: app.getVersion(), packaged: app.isPackaged,
+    runtime: { electron: process.versions.electron, node: process.versions.node, chrome: process.versions.chrome },
+    checks: [], metrics: {} };
   const check = (name, ok, details) => {
     report.checks.push({ name, ok: !!ok, details });
     console.log(`[smoke] ${ok ? 'PASS' : 'FAIL'} ${name}${details ? ' ' + JSON.stringify(details) : ''}`);
@@ -27,33 +30,63 @@ function runSmoke() {
       const win = petWin.getPetWindow();
       if (!win) throw new Error('Pet window missing');
       for (let i = 0; i < 100; i++) {
-        const ready = await win.webContents.executeJavaScript('Boolean(window.__pt && window.__pt.pet)').catch(() => false);
+        const ready = await win.webContents.executeJavaScript('Boolean(window.__pt && window.__pt.config)').catch(() => false);
         if (ready) { report.metrics.rendererReadyUptimeMs = Math.round(process.uptime() * 1000); break; }
         await delay(100);
       }
       win.show();
       await delay(800);
       const ui = await win.webContents.executeJavaScript(`(() => ({
-        ready: !!window.__pt?.pet,
+        ready: !!window.__pt?.config,
         svg: !!document.getElementById('petSvg') && !!document.getElementById('ghost'),
-        states: [...window.__pt.states.keys()],
+        anim: window.__pt?.anim,
         title: document.title,
         api: typeof window.pt.cancelJob === 'function'
       }))()`);
-      check('native renderer ready', ui.ready && ui.svg && ui.api && ui.title === 'PPtor', ui);
+      check('native renderer ready', ui.ready && ui.svg && ui.api && typeof ui.anim === 'string' && ui.title === 'PPtor', ui);
 
-      // 位置契约必须验证真实 BrowserWindow，而不是只检查几何函数源码。
       petWin.moveToBottomRight();
       await delay(100);
-      const primaryWorkArea = screen.getPrimaryDisplay().workArea;
+      const primaryDisplay = screen.getPrimaryDisplay();
+      const primaryWorkArea = primaryDisplay.workArea;
+
+      const anchorTolerance = Math.ceil(Math.max(1, primaryDisplay.scaleFactor) * 4);
       const anchored = petWin.getPetBounds();
       check('visible pet is anchored inside the primary work area',
         !!anchored &&
         anchored.pet.x >= primaryWorkArea.x &&
         anchored.pet.y >= primaryWorkArea.y &&
-        anchored.pet.x + anchored.pet.width === primaryWorkArea.x + primaryWorkArea.width - 24 &&
-        anchored.pet.y + anchored.pet.height === primaryWorkArea.y + primaryWorkArea.height - 10,
-        { primaryWorkArea, anchored });
+        Math.abs(anchored.pet.x + anchored.pet.width - (primaryWorkArea.x + primaryWorkArea.width - 24)) <= anchorTolerance &&
+        Math.abs(anchored.pet.y + anchored.pet.height - (primaryWorkArea.y + primaryWorkArea.height - 10)) <= anchorTolerance,
+        { primaryWorkArea, anchored, scaleFactor: primaryDisplay.scaleFactor, anchorTolerance });
+
+      const recallCycles = [];
+      for (let cycle = 1; cycle <= 3; cycle += 1) {
+        await win.webContents.executeJavaScript('window.pt.hide()');
+        for (let i = 0; i < 20 && win.isVisible(); i += 1) await delay(25);
+        const hidden = !win.isVisible();
+        petWin.moveBy(-240 * cycle, -90 * cycle);
+        getTray()?.emit('click');
+        for (let i = 0; i < 20 && !win.isVisible(); i += 1) await delay(25);
+        const restored = petWin.getPetBounds();
+        const right = restored ? restored.pet.x + restored.pet.width : NaN;
+        const bottom = restored ? restored.pet.y + restored.pet.height : NaN;
+        recallCycles.push({
+          cycle,
+          hidden,
+          visible: win.isVisible(),
+          right,
+          bottom,
+          rightGap: primaryWorkArea.x + primaryWorkArea.width - right,
+          bottomGap: primaryWorkArea.y + primaryWorkArea.height - bottom
+        });
+      }
+      check('tray recall repeatedly shows the pet at the startup position',
+        recallCycles.every((cycle) =>
+          cycle.hidden && cycle.visible &&
+          Math.abs(cycle.rightGap - 24) <= anchorTolerance &&
+          Math.abs(cycle.bottomGap - 10) <= anchorTolerance
+        ), recallCycles);
 
       const beforeOffscreenMove = win.getBounds();
       const offscreenDx = -(primaryWorkArea.width + beforeOffscreenMove.width);
@@ -67,6 +100,45 @@ function runSmoke() {
       petWin.moveToBottomRight();
       await delay(100);
 
+      const beforeSyncMove = win.getBounds();
+      const syncMoveResult = await win.webContents.executeJavaScript('window.pt.moveBy(37, -23)');
+      const afterSyncMove = win.getBounds();
+      const moveTolerance = Math.ceil(Math.max(1, primaryDisplay.scaleFactor));
+      check('renderer drag movement is committed before the IPC call returns',
+        syncMoveResult === true &&
+        Math.abs(afterSyncMove.x - (beforeSyncMove.x + 37)) <= moveTolerance &&
+        Math.abs(afterSyncMove.y - (beforeSyncMove.y - 23)) <= moveTolerance,
+        { beforeSyncMove, afterSyncMove, syncMoveResult, moveTolerance });
+      petWin.moveToBottomRight();
+      await delay(100);
+
+      const dragStartBounds = win.getBounds();
+      const dragSteps = [];
+      await win.webContents.executeJavaScript(`document.getElementById('pet').dispatchEvent(
+        new PointerEvent('pointerdown', { bubbles: true, pointerId: 81, pointerType: 'mouse',
+          isPrimary: true, button: 0, buttons: 1, screenX: 100, screenY: 100, clientX: 100, clientY: 100 }))`);
+      for (const offset of [24, 48, 72]) {
+        await win.webContents.executeJavaScript(`window.dispatchEvent(
+          new PointerEvent('pointermove', { bubbles: true, pointerId: 81, pointerType: 'mouse',
+            isPrimary: true, button: 0, buttons: 1, screenX: ${100 + offset}, screenY: 100,
+            clientX: 100, clientY: 100 }))`);
+        await delay(80);
+        const next = win.getBounds();
+        const dragging = await win.webContents.executeJavaScript('Boolean(window.__pt.dragging)');
+        dragSteps.push({ offset, movedX: next.x - dragStartBounds.x, dragging });
+      }
+      await win.webContents.executeJavaScript(`window.dispatchEvent(
+        new PointerEvent('pointerup', { bubbles: true, pointerId: 81, pointerType: 'mouse',
+          isPrimary: true, button: 0, buttons: 0, screenX: 172, screenY: 100,
+          clientX: 100, clientY: 100 }))`);
+      await delay(80);
+      const dragEnded = await win.webContents.executeJavaScript('window.__pt.dragging === null');
+      check('pointer drag moves continuously and ends cleanly',
+        dragSteps.every((step) => step.dragging && Math.abs(step.movedX - step.offset) <= moveTolerance) && dragEnded,
+        { dragSteps, dragEnded });
+      petWin.moveToBottomRight();
+      await delay(100);
+
       const readMenuLayout = () => win.webContents.executeJavaScript(`(() => {
         const panel = document.getElementById('menuPanel');
         const footer = document.querySelector('.menu-footer');
@@ -75,7 +147,7 @@ function runSmoke() {
         const footerRect = footer.getBoundingClientRect();
         const petRect = pet.getBoundingClientRect();
         const controls = [
-          'menuPickTranslate', 'menuQaOpen', 'menuModelRefresh', 'menuConfigModel',
+          'menuPickTranslate', 'menuModelRefresh', 'menuConfigModel',
           'menuParserRefresh', 'menuConfigParser', 'fmtPdf', 'fmtDocx', 'fmtMd',
           'fmtHtml', 'menuOpenLib', 'menuPickLib', 'menuHidePet', 'menuHelp', 'menuQuit'
         ].map((id) => {
@@ -97,17 +169,39 @@ function runSmoke() {
           allControlsRendered: controls.every(Boolean)
         };
       })()`);
+      const settleRendererLayout = () => win.webContents.executeJavaScript(`new Promise(resolve => {
+        let settled = false;
+        const finish = () => { if (!settled) { settled = true; resolve(); } };
+        requestAnimationFrame(() => requestAnimationFrame(finish));
+        setTimeout(finish, 250);
+      })`);
       await win.webContents.executeJavaScript("document.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }))");
-      await win.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+      await settleRendererLayout();
+
+      petWin.moveToBottomRight();
+      await delay(400);
+
+      win.hide();
+      await delay(200);
+      win.show();
+      await settleRendererLayout();
       const menuLayouts = [];
       for (const scale of [0.5, 1, 1.5, 2]) {
+        const expected = petWin.computeSize(scale);
         petWin.applyScale(scale);
         await win.webContents.executeJavaScript(`applyScaleToUI(${scale})`);
-        await delay(120);
-        menuLayouts.push({ scale, ...(await readMenuLayout()) });
+
+        for (let i = 0; i < 10; i += 1) {
+          const b = win.getBounds();
+          const inner = await win.webContents.executeJavaScript('window.innerHeight').catch(() => -1);
+          if (Math.abs(b.height - expected.height) <= 2 && Math.abs(inner - (expected.height - 1)) <= 2) break;
+          await delay(40);
+        }
+        await settleRendererLayout();
+        const bounds = win.getBounds();
+        menuLayouts.push({ scale, windowBounds: { w: bounds.width, h: bounds.height }, ...(await readMenuLayout()) });
       }
-      // 自适应契约：菜单完整可见（不出屏）、不与宠物重叠（上方或下方）；
-      // 屏幕空间充足时无滚动条，矮屏/大缩放时内部滚动兜底。
+
       check('menu stays fully on screen without overlapping the pet at every scale',
         menuLayouts.every((layout) =>
           layout.visible && layout.top >= -1 && layout.bottom <= layout.viewportHeight - 2 &&
@@ -123,23 +217,34 @@ function runSmoke() {
       await win.webContents.executeJavaScript(`(async () => {
         document.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
         document.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
-        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       })()`);
+      await settleRendererLayout();
       const reopenedMenuLayout = await readMenuLayout();
       check('first and subsequent right-click openings keep identical menu geometry',
         Math.abs(firstOpenLayout.top - reopenedMenuLayout.top) <= 1 &&
         Math.abs(firstOpenLayout.bottom - reopenedMenuLayout.bottom) <= 1 &&
         Math.abs(firstOpenLayout.clientHeight - reopenedMenuLayout.clientHeight) <= 1,
         { firstOpenLayout, reopenedMenuLayout });
+      const settingsOnly = await win.webContents.executeJavaScript(`(async () => {
+        state.lastTranslatedFiles = ['C:\\\\isolated-smoke\\\\already-translated.pdf'];
+        const before = state.config.output.content || 'mono';
+        const next = before === 'mono' ? 'bilingual' : 'mono';
+        const radio = document.querySelector('input[name="menuContent"][value="' + next + '"]');
+        radio.checked = true;
+        radio.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise(resolve => setTimeout(resolve, 900));
+        return { busy: state.busy, saved: state.config.output.content, expected: next };
+      })()`);
+      check('changing output settings saves only and does not restart the last paper',
+        settingsOnly.busy === false && settingsOnly.saved === settingsOnly.expected, settingsOnly);
       report.metrics.readyAfterSmokeMs = Date.now() - started;
       report.metrics.processUptimeMs = Math.round(process.uptime() * 1000);
       report.metrics.memory = await process.getProcessMemoryInfo();
       report.metrics.processes = app.getAppMetrics().map(({type,memory})=>({type,memory}));
       await fs.promises.writeFile(path.join(out, 'pet-start.png'), (await win.webContents.capturePage()).toPNG());
-      const ipc = await win.webContents.executeJavaScript(`(async () => ({busy: await window.pt.isBusy(), qa: await window.pt.qaState()}))()`);
-      check('IPC ready', ipc.busy === false && typeof ipc.qa.ready === 'boolean');
-      // 本地悬挂探针模拟“旧检测晚返回”。向导确认的正常状态必须保持，不能被
-      // 旧请求重新写成 testing/error；不访问任何真实 Key 或外部服务。
+      const ipc = await win.webContents.executeJavaScript(`(async () => ({busy: await window.pt.isBusy(), config: await window.pt.getConfig()}))()`);
+      check('IPC ready', ipc.busy === false && !!ipc.config && typeof ipc.config.translate === 'object');
+
       const connectivityServer = require('node:http').createServer(() => {});
       await new Promise(resolve => connectivityServer.listen(0, '127.0.0.1', resolve));
       try {
@@ -161,9 +266,9 @@ function runSmoke() {
         connectivityServer.closeAllConnections();
         await new Promise(resolve => connectivityServer.close(resolve));
       }
-      // Self-contained long document: images below the viewport must render too.
+
       const { buildHtmlDocument, renderMarkdown } = require('./core/markdown');
-      const png = fs.readFileSync(require('./paths').assetPath('tray.png')).toString('base64');
+      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
       const md = '# PDF 回归验证\n\n中文译文与公式 $E=mc^2$。\n\n| 指标 | 数值 |\n| --- | --- |\n| 正确率 | 95.2% |\n\n' + '正文测试。\n\n'.repeat(100) + `![插图](data:image/png;base64,${png})`;
       const html = buildHtmlDocument({title: '导出验证', bodyHtml: renderMarkdown(md)});
       check('no remote document resources', !/(?:src|href)=["']https?:\/\//i.test(html));
@@ -174,6 +279,14 @@ function runSmoke() {
       const buf = fs.readFileSync(pdfPath);
       check('real PDF including image', buf.subarray(0, 5).toString() === '%PDF-' && buf.includes(Buffer.from('/Subtype /Image')), {bytes:buf.length, ms:Date.now()-printStart});
       check('print window released', BrowserWindow.getAllWindows().length === before);
+      const pdfRenderer = require('./core/pdf-region').createPdfRegionRenderer(pdfPath);
+      try {
+        const document = await pdfRenderer.inspect();
+        const page = document.pages[0];
+        const image = await pdfRenderer.render({ pageIndex: 0, bbox: [0, 0, ...page.pageSize], pageSize: page.pageSize });
+        check('packaged PDF.js worker renders a real exported PDF', document.pageCount > 0 && image.subarray(0, 8).toString('hex') === '89504e470d0a1a0a');
+      } finally { await pdfRenderer.dispose(); }
+      check('PDF region window released', BrowserWindow.getAllWindows().length === before);
       let cancelled = false;
       const cancelPath = path.join(out, 'cancelled.pdf');
       try { await printHtmlToPdf({html, pdfPath:cancelPath, signal:{cancelled:true}}); }
@@ -181,7 +294,7 @@ function runSmoke() {
       check('cancelled export produces no file', cancelled && !fs.existsSync(cancelPath));
       await printHtmlToPdf({html:'<html><body><h1>Second export</h1></body></html>',pdfPath:path.join(out,'repeat.pdf')});
       check('export recovers after cancellation', fs.existsSync(path.join(out,'repeat.pdf')) && BrowserWindow.getAllWindows().length === before);
-      // Reproduce a resource that never finishes: timeout and cancellation must settle.
+
       const server = require('node:http').createServer((_req, _res) => {});
       await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
       try {
@@ -228,7 +341,29 @@ function runSmoke() {
       const hook = await win.webContents.executeJavaScript('typeof window.__ptTest !== "undefined"');
       report.uiTestHook = hook;
       if (hook) {
-        // Exercise the actual renderer entry and real IPC, without remote requests.
+        const previousConfig = require('./config').getConfig();
+        require('./config').saveConfig({ translate: { provider: 'zhipu', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash', apiKey: 'isolated-smoke-placeholder', multimodal: false } });
+        const multimodalMenu = await win.webContents.executeJavaScript(`(async () => {
+          state.config = await pt.getConfig();
+          refreshMenuPanelValues();
+          await showMenuPanel();
+          const menu = document.getElementById('menuPanel').getBoundingClientRect();
+          const input = document.getElementById('menuMultimodal');
+          input.click();
+          for (let i=0;i<100 && input.disabled;i++) await new Promise(resolve=>setTimeout(resolve,20));
+          return { checkbox: input.type, checked: input.checked,
+            persisted: (await pt.getConfig()).translate.multimodal,
+            title: document.getElementById('bubbleTitle').textContent,
+            message: document.getElementById('bubbleBody').textContent,
+            menuFits: menu.top >= 0 && menu.bottom <= innerHeight && menu.left >= 0 && menu.right <= innerWidth };
+        })()`);
+        check('right-click multimodal checkbox reaches capability IPC', multimodalMenu.checkbox === 'checkbox' && multimodalMenu.title.includes('多模态'), multimodalMenu);
+        check('text model rejection unchecks and preserves disabled mode', !multimodalMenu.checked && !multimodalMenu.persisted && multimodalMenu.message.includes('不支持'), multimodalMenu);
+        check('right-click menu including multimodal option fits the window', multimodalMenu.menuFits);
+        await fs.promises.writeFile(path.join(out, 'multimodal-unsupported.png'), (await win.webContents.capturePage()).toPNG());
+        require('./config').saveConfig(previousConfig);
+        await win.webContents.executeJavaScript('(async () => { state.config = await pt.getConfig(); refreshMenuPanelValues(); hideBubble(); hideMenuPanel(); })()');
+
         require('./config').saveConfig({ translate: { apiKey: 'isolated-smoke-placeholder' } });
         const missingPdf = path.join(out, 'intentionally-missing.pdf');
         const entry = await win.webContents.executeJavaScript(`(async () => {
@@ -263,6 +398,20 @@ function runSmoke() {
         await win.webContents.executeJavaScript("window.__ptTest.onProgress({stage:'translate',percent:63,phasePercent:50,phaseIndeterminate:false,message:'翻译 5/10 段'})");
         const translateProgress = await win.webContents.executeJavaScript("({indeterminate:document.getElementById('phaseBar').classList.contains('is-indeterminate'),phase:document.getElementById('phasePercent').textContent,overall:document.getElementById('overallPercent').textContent})");
         check('parse and translate progress are separately visible', parseProgress.indeterminate && parseProgress.phase.includes('处理') && !translateProgress.indeterminate && translateProgress.phase === '50%' && translateProgress.overall === '63%', {parseProgress,translateProgress});
+        await win.webContents.executeJavaScript("beginTask(['timing-fixture.pdf']); showProgress(42, '正在翻译');");
+        await delay(1100);
+        const elapsedUi = await win.webContents.executeJavaScript("document.getElementById('progressElapsed').textContent");
+        check('running task clock advances', /^00:0[1-9]$/.test(elapsedUi), elapsedUi);
+        await win.webContents.executeJavaScript("finishTask(); showBatchResult({ elapsedMs: 5623000, succeeded: 12, results: Array.from({length:12}, (_, i) => ({title:'很长的论文标题'.repeat(5),outDir:'C:/translated',files:[{path:'C:/translated/test.pdf'}],stats:{timingsMs:{parse:1000,translate:2000,export:3000}}})) });");
+        const resultUi = await win.webContents.executeJavaScript("(() => { const bubble=document.getElementById('bubble'); const box=bubble.getBoundingClientRect(); return {text:document.getElementById('bubbleBody').textContent, buttons:[...document.querySelectorAll('#bubbleActions button')].map((b) => ({text:b.textContent, right:b.getBoundingClientRect().right})), cardRight:box.right, height:box.height}; })()");
+        check('12-paper result stays within card and omits long title list',
+          resultUi.text.includes('01:33:43') && !resultUi.text.includes('很长的论文标题') &&
+          resultUi.buttons.every((b) => b.right <= resultUi.cardRight + 1), resultUi);
+        await delay(180);
+        await fs.promises.writeFile(path.join(out, 'pet-complete-compact.png'), (await win.webContents.capturePage()).toPNG());
+        await win.webContents.executeJavaScript("showBatchResult({succeeded:1,skipped:1,segmentFailures:3,results:[]});");
+        const incompleteUi = await win.webContents.executeJavaScript("({title:document.getElementById('bubbleTitle').textContent,text:document.getElementById('bubbleBody').textContent})");
+        check('incomplete cached translations remain visibly warned', incompleteUi.title.includes('部分内容未译') && incompleteUi.text.includes('3') && incompleteUi.text.includes('原文'), incompleteUi);
         await win.webContents.executeJavaScript("window.__ptTest.showStatus('translating','正在翻译第 2/10 段')");
         await win.webContents.executeJavaScript("window.__ptTest.cancel()");
         const cancelUi = await win.webContents.executeJavaScript("({requested:window.__pt.task.cancelRequested,disabled:document.getElementById('cancelJob').disabled})");

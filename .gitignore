@@ -1,18 +1,27 @@
 node_modules/
-dist/
+__pycache__/
 release/
+release2/
+dist/
 test-out/
+test-materials/
 *.log
 .DS_Store
 Thumbs.db
 
-# 运行时数据与凭据（含 safeStorage 加密密钥、译文、缓存）
+# 运行时数据与凭据
 config/
 cache/
 PPtor-data/
+docs/密钥.txt
+translated/
+.env
 
-# 自检与开发产物
-.tmp/
-chat-smoke-results/
-smoke-results/
+# 工作区产物
+.workbuddy/
 prompt_out.txt
+.tmp/
+smoke-results/
+
+# 本地论文样本
+/docs/*.pdf

@@ -1,12 +1,5 @@
 'use strict';
 
-/**
- * 配置存储
- *
- * 位置：<软件根目录>/config/settings.json
- * 原则：所有可调参数都有合理默认值 —— 用户不填任何东西，也能靠
- *       MinerU 云端解析 + 模型 API 跑通一次完整翻译。
- */
 const fs = require('node:fs');
 const { safeStorage } = require('electron');
 
@@ -14,21 +7,47 @@ const { configFile } = require('./paths');
 const { writeJsonAtomicSync } = require('./core/fsx');
 
 let cache = null;
+const STORED_KEY = '__PPTOR_STORED_KEY__';
+
+const STANDARD_PROFILES = [
+  {
+    id: 'profile-deepseek-flash',
+    displayName: 'deepseek-flash',
+    provider: 'deepseek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-flash',
+    credentialId: 'credential-deepseek-main'
+  },
+  {
+    id: 'profile-glm4-flash',
+    displayName: 'glm-4-flash',
+    provider: 'zhipu',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    model: 'glm-4-flash',
+    credentialId: 'credential-zhipu-main'
+  },
+  {
+    id: 'profile-mimo-v26-flash',
+    displayName: 'mimo-v2.6-flash',
+    provider: 'mimo',
+    baseUrl: 'https://api.xiaomimimo.com/v1',
+    model: 'mimo-v2.6-flash',
+    credentialId: 'credential-mimo-main'
+  }
+];
 
 const DEFAULTS = {
-  /* 桌宠外观与行为 */
+
   pet: {
-    scale: 1, // 缩放由桌宠上的 Ctrl+滚轮调整
-    x: null, // 窗口坐标，null = 首次启动时贴屏幕右下角
+    scale: 1,
+    x: null,
     y: null,
     hidden: false,
-    alwaysOnTop: true // 全屏游戏/演示时可关闭，避免打扰
+    alwaysOnTop: true
   },
 
-  /* PDF 解析 */
-  parser: {
-    // local       = 本机已安装的 mineru / magic-pdf 命令行（离线、免费、体积大）
-      // cloud       = MinerU 官方 API（需 token，稳定、额度可控）
+parser: {
+
     mode: 'cloud',
     mineruToken: '',
     modelVersion: 'vlm',
@@ -36,8 +55,12 @@ const DEFAULTS = {
     language: 'ch'
   },
 
-  /* 翻译模型（任意 OpenAI 兼容服务） */
-  translate: {
+translate: {
+    multimodal: false,
+    modelLibraryVersion: 1,
+    activeModelId: 'profile-deepseek-flash',
+    modelProfiles: JSON.parse(JSON.stringify(STANDARD_PROFILES)),
+    credentials: {},
     provider: 'deepseek',
     baseUrl: 'https://api.deepseek.com/v1',
     apiKey: '',
@@ -45,44 +68,36 @@ const DEFAULTS = {
     providerKeys: {
       deepseek: '',
       zhipu: '',
-      gemini: '',
+      mimo: '',
       custom: ''
     },
-    // 翻译是保真任务，低随机度可减少跑偏后的质量重试。
+
     temperature: 0.2,
     concurrency: 3,
     maxRetries: 3,
     chunkTokens: 1200,
     sourceLang: 'en',
-    targetLang: 'zh', // 固定简体中文，界面上不再提供切换（见 initStore 的归一化）
-    // 翻译不需要长推理；DeepSeek 默认开启思考，显式关闭以减少耗时与 token。
+    targetLang: 'zh',
+
     thinking: 'off',
-    glossary: '', // 术语表配置（每行 English=中文）
-    contextWindow: 0 // 上下文窗口上限 Token 数，0 为根据模型自动推断
+    glossary: '',
+    contextWindow: 0
   },
 
-  /* 输出（默认：通用排版 / 只保留译文 / pdf） */
-  output: {
-    /* 翻译文档库：所有产物都归档到这里，相当于「备份」
-       空 = <软件根目录>/translated
-       每个任务一个以「中文标题」命名的子目录 */
+output: {
+
     libraryDir: '',
 
-    layout: 'generic', // faithful = 严格按原始论文排版；generic = 通用排版
-    content: 'mono', // mono = 只留译文；bilingual = 双语对照
-    formats: ['pdf'], // pdf | docx | md | html，可多选
-    renderMath: true, // PDF/HTML 中用 KaTeX 渲染公式
-    allowExternalImages: false // 保持导出完全离线、自包含
+    content: 'mono',
+    formats: ['pdf'],
+    renderMath: true,
+    allowExternalImages: false
   },
 
-  /* 首次配置向导是否已完成 */
-  onboardingDone: false,
+onboardingDone: false,
 
-  /* 最近一次翻译的文件路径列表 */
-  lastFiles: []
+lastFiles: []
 };
-
-/* ---------------------------- 深合并 ---------------------------- */
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -93,6 +108,7 @@ function deepMerge(base, patch) {
   if (!isPlainObject(patch)) return patch === undefined ? out : patch;
 
   for (const [key, value] of Object.entries(patch)) {
+    if (['__proto__', 'constructor', 'prototype'].includes(key)) continue;
     if (isPlainObject(value) && isPlainObject(out[key])) {
       out[key] = deepMerge(out[key], value);
     } else if (value !== undefined) {
@@ -113,14 +129,6 @@ function normalizeFormats(formats) {
   return out.length ? out : ['pdf'];
 }
 
-/* ---------------------------- 凭据加密 ---------------------------- */
-/*
- * API Key 不再明文落盘：用 Electron safeStorage（Windows 走 DPAPI，绑定当前用户）。
- * 磁盘上存 translate.apiKeyEnc（base64），内存里始终是明文 apiKey（getConfig 的
- * 行为不变，渲染层测试连通 / 拉模型列表照常工作）。
- * 加密不可用时回退明文（旧版本行为），启动时打一条警告。
- */
-
 let lastPlaintextFallback = false;
 function wasPlaintextFallback() {
   return lastPlaintextFallback;
@@ -129,11 +137,13 @@ function clearPlaintextFallback() {
   lastPlaintextFallback = false;
 }
 
+// 解密状态只保留在内存。
+const credentialDecryptState = { token: false, apiKey: false };
+
 function encryptKey(plain) {
   if (!plain) return null;
   try {
-    if (safeStorage.isEncryptionAvailable()) {
-      lastPlaintextFallback = false;
+    if (safeStorage && typeof safeStorage.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable()) {
       return safeStorage.encryptString(plain).toString('base64');
     }
     lastPlaintextFallback = true;
@@ -148,23 +158,57 @@ function encryptKey(plain) {
 function decryptKey(enc) {
   if (!enc) return '';
   try {
-    return safeStorage.decryptString(Buffer.from(enc, 'base64'));
+    if (safeStorage && typeof safeStorage.decryptString === 'function') {
+      return safeStorage.decryptString(Buffer.from(enc, 'base64'));
+    }
+    return '';
   } catch {
-    return ''; // 换机器 / 换系统后 DPAPI 解不开 → 视为未配置，用户重填即可
+    return '';
   }
 }
-
-/* ---------------------------- 读写 ---------------------------- */
 
 function inferProvider(baseUrl) {
   const url = String(baseUrl || '').toLowerCase();
   if (url.includes('deepseek.com')) return 'deepseek';
   if (url.includes('bigmodel.cn')) return 'zhipu';
-  if (url.includes('googleapis.com') || url.includes('google.com')) return 'gemini';
+  if (url.includes('xiaomimimo.com') || url.includes('mimo.mi.com')) return 'mimo';
   return 'custom';
 }
 
-// 硅基流动不再作为内置服务商。旧用户仍可通过“自定义接口”继续使用原地址、模型和 Key。
+function syncActiveProjection(translate) {
+  if (!translate || typeof translate !== 'object') return;
+  if (!Array.isArray(translate.modelProfiles) || !translate.modelProfiles.length) {
+    translate.modelProfiles = JSON.parse(JSON.stringify(STANDARD_PROFILES));
+  }
+  if (!translate.credentials || typeof translate.credentials !== 'object') {
+    translate.credentials = {};
+  }
+  if (!translate.providerKeys || typeof translate.providerKeys !== 'object') {
+    translate.providerKeys = {};
+  }
+
+  let active = translate.modelProfiles.find((p) => p.id === translate.activeModelId);
+  if (!active) {
+    active = translate.modelProfiles[0];
+    translate.activeModelId = active.id;
+  }
+
+  translate.provider = active.provider || inferProvider(active.baseUrl);
+  translate.baseUrl = active.baseUrl;
+  translate.model = active.model;
+  translate.apiKey = translate.credentials[active.credentialId] || '';
+
+  translate.providerKeys[translate.provider] = translate.apiKey;
+
+  for (const p of translate.modelProfiles) {
+    if (p.provider && p.credentialId && translate.credentials[p.credentialId]) {
+      if (!translate.providerKeys[p.provider]) {
+        translate.providerKeys[p.provider] = translate.credentials[p.credentialId];
+      }
+    }
+  }
+}
+
 function migrateRemovedProvider(translate) {
   if (!translate || typeof translate !== 'object') return false;
   const keys = translate.providerKeys && typeof translate.providerKeys === 'object'
@@ -181,13 +225,45 @@ function migrateRemovedProvider(translate) {
   return wasCurrent || hadLegacyKey;
 }
 
+function isGoogleGeminiProfile(profile) {
+  if (!profile || typeof profile !== 'object') return false;
+  if (String(profile.provider || '').toLowerCase() === 'gemini') return true;
+  return /googleapis\.com|google\.com/i.test(String(profile.baseUrl || ''));
+}
+
+function migrateRemovedGemini(translate) {
+  if (!translate || typeof translate !== 'object') return false;
+  const profiles = Array.isArray(translate.modelProfiles) ? translate.modelProfiles : [];
+  const keys = translate.providerKeys && typeof translate.providerKeys === 'object'
+    ? translate.providerKeys
+    : null;
+  const hadProviderKey = !!(keys && Object.prototype.hasOwnProperty.call(keys, 'gemini'));
+  const removed = profiles.filter(isGoogleGeminiProfile);
+  if (!removed.length && !hadProviderKey) return false;
+
+  const remaining = profiles.filter((profile) => !isGoogleGeminiProfile(profile));
+  const credentials = translate.credentials && typeof translate.credentials === 'object'
+    ? translate.credentials
+    : (translate.credentials = {});
+  const keptCredentialIds = new Set(remaining.map((profile) => profile && profile.credentialId).filter(Boolean));
+  for (const profile of removed) {
+    const credentialId = profile && profile.credentialId;
+    if (credentialId && !keptCredentialIds.has(credentialId)) delete credentials[credentialId];
+  }
+  if (keys) delete keys.gemini;
+  translate.modelProfiles = remaining.length ? remaining : JSON.parse(JSON.stringify(STANDARD_PROFILES));
+  if (!translate.modelProfiles.some((profile) => profile.id === translate.activeModelId)) {
+    translate.activeModelId = translate.modelProfiles[0].id;
+  }
+  return true;
+}
+
 function initStore() {
   const file = configFile();
   let shouldPersist = false;
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
 
-    // 旧版本明文凭据或加密块 → 内存中统一为明文
     const hadApiKeyEnc = !!raw.translate?.apiKeyEnc;
     const hadTokenEnc = !!raw.parser?.mineruTokenEnc;
 
@@ -196,11 +272,26 @@ function initStore() {
       raw.translate.providerKeys = {};
     }
 
-    // 解密多模型 providerKeysEnc
+    if (raw.translate.credentialsEnc && typeof raw.translate.credentialsEnc === 'object') {
+      if (!raw.translate.credentials) raw.translate.credentials = {};
+      for (const [cid, enc] of Object.entries(raw.translate.credentialsEnc)) {
+        if (enc) {
+          const plain = decryptKey(enc);
+          if (!plain) credentialDecryptState.apiKey = true;
+          raw.translate.credentials[cid] = plain;
+        }
+      }
+      delete raw.translate.credentialsEnc;
+    } else if (!raw.translate.credentials || typeof raw.translate.credentials !== 'object') {
+      raw.translate.credentials = {};
+    }
+
     if (raw.translate.providerKeysEnc && typeof raw.translate.providerKeysEnc === 'object') {
       for (const [prov, enc] of Object.entries(raw.translate.providerKeysEnc)) {
         if (enc) {
-          raw.translate.providerKeys[prov] = decryptKey(enc);
+          const plain = decryptKey(enc);
+          if (!plain) credentialDecryptState.apiKey = true;
+          raw.translate.providerKeys[prov] = plain;
         }
       }
       delete raw.translate.providerKeysEnc;
@@ -208,17 +299,24 @@ function initStore() {
 
     if (raw.translate.apiKeyEnc) {
       const decrypted = decryptKey(raw.translate.apiKeyEnc);
+      if (!decrypted) credentialDecryptState.apiKey = true;
       raw.translate.apiKey = decrypted;
       delete raw.translate.apiKeyEnc;
     }
     if (raw.parser && raw.parser.mineruTokenEnc) {
-      raw.parser.mineruToken = decryptKey(raw.parser.mineruTokenEnc);
+      const plain = decryptKey(raw.parser.mineruTokenEnc);
+      if (!plain) credentialDecryptState.token = true;
+      raw.parser.mineruToken = plain;
       delete raw.parser.mineruTokenEnc;
     }
 
     if (migrateRemovedProvider(raw.translate)) shouldPersist = true;
 
-    // 存量兼容迁移：如果 providerKeys 对应槽位为空，且当前 apiKey 存在，则归档到对应 provider
+    if (raw.output && Object.prototype.hasOwnProperty.call(raw.output, 'layout')) {
+      delete raw.output.layout;
+      shouldPersist = true;
+    }
+
     const inferred = inferProvider(raw.translate.baseUrl);
     const prov = raw.translate.provider || inferred;
     raw.translate.provider = prov;
@@ -227,28 +325,71 @@ function initStore() {
     }
     raw.translate.apiKey = raw.translate.providerKeys[prov] || '';
 
-    // 旧版本明文凭据只在确有内容时触发一次迁移写盘。
     shouldPersist ||= (!!raw.translate?.apiKey && !hadApiKeyEnc) || (!!raw.parser?.mineruToken && !hadTokenEnc);
-    cache = deepMerge(DEFAULTS, raw);
+
+    if (raw.translate.modelLibraryVersion !== 1) {
+      raw.translate.modelLibraryVersion = 1;
+      shouldPersist = true;
+      if (!Array.isArray(raw.translate.modelProfiles) || !raw.translate.modelProfiles.length) {
+        raw.translate.modelProfiles = JSON.parse(JSON.stringify(STANDARD_PROFILES));
+      }
+      if (!raw.translate.credentials) raw.translate.credentials = {};
+
+      if (raw.translate.providerKeys && typeof raw.translate.providerKeys === 'object') {
+        if (raw.translate.providerKeys.deepseek) {
+          raw.translate.credentials['credential-deepseek-main'] = raw.translate.providerKeys.deepseek;
+        }
+        if (raw.translate.providerKeys.zhipu) {
+          raw.translate.credentials['credential-zhipu-main'] = raw.translate.providerKeys.zhipu;
+        }
+        if (raw.translate.providerKeys.mimo) {
+          raw.translate.credentials['credential-mimo-main'] = raw.translate.providerKeys.mimo;
+        }
+        if (raw.translate.providerKeys.custom) {
+          raw.translate.credentials['credential-custom-main'] = raw.translate.providerKeys.custom;
+        }
+      }
+
+      const curBaseUrl = raw.translate.baseUrl;
+      const curModel = raw.translate.model;
+      const curKey = raw.translate.apiKey;
+      let matched = raw.translate.modelProfiles.find((p) => p.baseUrl === curBaseUrl && p.model === curModel);
+      if (!matched && (curBaseUrl || curModel)) {
+        matched = {
+          id: `profile-${prov}-${Date.now().toString(36)}`,
+          displayName: curModel || `${prov} model`,
+          provider: prov,
+          baseUrl: curBaseUrl || 'https://api.deepseek.com/v1',
+          model: curModel || 'deepseek-chat',
+          credentialId: `credential-${prov}-main`
+        };
+        raw.translate.modelProfiles.unshift(matched);
+      }
+      if (matched) {
+        raw.translate.activeModelId = matched.id;
+        if (curKey) {
+          raw.translate.credentials[matched.credentialId] = curKey;
+        }
+      } else if (!raw.translate.activeModelId) {
+        raw.translate.activeModelId = raw.translate.modelProfiles[0].id;
+      }
+    }
+
+    cache = deepMerge(cloneConfig(DEFAULTS), raw);
   } catch {
-    cache = deepMerge(DEFAULTS, {});
+    cache = cloneConfig(DEFAULTS);
   }
-  // 已移除的免登录通道无法出图，老配置一律归一到云端 API
-  if (cache.parser && cache.parser.mode !== 'local') {
+
+  if (cache.parser) {
     if (cache.parser.mode !== 'cloud') shouldPersist = true;
     cache.parser.mode = 'cloud';
   }
-  // 目标语言固定为简体中文：菜单已移除该设置，老配置里选过别的语言也拉回来
+
   if (!cache.translate) cache.translate = {};
+  cache.translate.multimodal = cache.translate.multimodal === true;
   if (cache.translate.targetLang !== 'zh') shouldPersist = true;
   cache.translate.targetLang = 'zh';
-  // DeepSeek 旧模型名会让实际翻译测试误报连接失败；统一展示并保存为当前 Flash 名称。
-  if (inferProvider(cache.translate.baseUrl) === 'deepseek' &&
-      ['deepseek-chat', 'deepseek-reasoner'].includes(cache.translate.model)) {
-    cache.translate.model = 'deepseek-flash';
-    shouldPersist = true;
-  }
-  // 输出内容支持 mono（只留译文）与 bilingual（双语对照），异常值回退为 mono
+
   if (!cache.output || typeof cache.output !== 'object') cache.output = {};
   if (cache.output.content !== 'mono' && cache.output.content !== 'bilingual') {
     cache.output.content = 'mono';
@@ -261,20 +402,75 @@ function initStore() {
   const normalizedFormats = normalizeFormats(cache.output.formats);
   if (JSON.stringify(normalizedFormats) !== JSON.stringify(cache.output.formats)) shouldPersist = true;
   cache.output.formats = normalizedFormats;
-  // 存量迁移：旧默认 temperature=1.3 会放大术语漂移，统一钳制回 0.2。
+
   if (cache.translate && Math.abs(Number(cache.translate.temperature) - 1.3) < 1e-9) {
     cache.translate.temperature = 0.2;
     shouldPersist = true;
   }
-  // 只有凭据迁移或旧配置归一化时写盘；普通启动不再同步改写 settings.json。
+
+  if (cache.translate && migrateRemovedGemini(cache.translate)) shouldPersist = true;
+
+  if (cache.translate) {
+    if (!Array.isArray(cache.translate.modelProfiles) || !cache.translate.modelProfiles.length) {
+      cache.translate.modelProfiles = JSON.parse(JSON.stringify(STANDARD_PROFILES));
+      shouldPersist = true;
+    }
+    if (!cache.translate.credentials) cache.translate.credentials = {};
+
+    for (const p of cache.translate.modelProfiles) {
+      if (p.id === 'profile-deepseek-flash' || p.id === 'profile-deepseek-chat') {
+        p.id = 'profile-deepseek-flash';
+        if (p.provider === 'zhipu' || p.model === 'deepseek-chat' || p.model === 'deepseek-reasoner') {
+          p.provider = 'deepseek';
+          p.baseUrl = 'https://api.deepseek.com/v1';
+          p.model = 'deepseek-flash';
+          p.displayName = 'deepseek-flash';
+          p.credentialId = 'credential-deepseek-main';
+          shouldPersist = true;
+        }
+      }
+    }
+
+    if (cache.translate.activeModelId === 'profile-deepseek-chat') {
+      cache.translate.activeModelId = 'profile-deepseek-flash';
+      shouldPersist = true;
+    }
+
+    if (cache.translate.providerKeys && typeof cache.translate.providerKeys === 'object') {
+      for (const p of cache.translate.modelProfiles) {
+        if (p.provider && cache.translate.providerKeys[p.provider]) {
+          if (!cache.translate.credentials[p.credentialId]) {
+            cache.translate.credentials[p.credentialId] = cache.translate.providerKeys[p.provider];
+            shouldPersist = true;
+          }
+        }
+      }
+    }
+  }
+
+  syncActiveProjection(cache.translate);
+
   if (shouldPersist) persist();
   return cache;
 }
 
-function persist() {
-  try {
-    const t = { ...((cache && cache.translate) || {}) };
-    const p = { ...((cache && cache.parser) || {}) };
+function persist(next = cache) {
+    lastPlaintextFallback = false;
+    const t = { ...((next && next.translate) || {}) };
+    const p = { ...((next && next.parser) || {}) };
+
+    for (const field of ['credentials', 'providerKeys']) {
+      const plain = {};
+      const encrypted = {};
+      for (const [id, key] of Object.entries(t[field] || {})) {
+        if (!key) continue;
+        const enc = encryptKey(key);
+        if (enc) encrypted[id] = enc;
+        else plain[id] = key;
+      }
+      t[field] = plain;
+      t[`${field}Enc`] = encrypted;
+    }
 
     const apiKeyEnc = encryptKey(t.apiKey);
     if (apiKeyEnc != null) {
@@ -282,20 +478,6 @@ function persist() {
       t.apiKeyEnc = apiKeyEnc;
     } else {
       delete t.apiKeyEnc;
-    }
-
-    // 加密各服务商各自的独立 Key
-    if (t.providerKeys && typeof t.providerKeys === 'object') {
-      const pKeysEnc = {};
-      for (const [prov, keyVal] of Object.entries(t.providerKeys)) {
-        if (keyVal) {
-          const enc = encryptKey(keyVal);
-          if (enc) pKeysEnc[prov] = enc;
-        }
-      }
-      t.providerKeysEnc = pKeysEnc;
-      // 磁盘上不保留明文对象
-      t.providerKeys = {};
     }
 
     const tokenEnc = encryptKey(p.mineruToken);
@@ -306,10 +488,7 @@ function persist() {
       delete p.mineruTokenEnc;
     }
 
-    writeJsonAtomicSync(configFile(), { ...cache, translate: t, parser: p });
-  } catch (err) {
-    console.warn('[config] 保存失败：', err.message);
-  }
+    writeJsonAtomicSync(configFile(), { ...next, translate: t, parser: p });
 }
 
 function cloneConfig(obj) {
@@ -317,14 +496,56 @@ function cloneConfig(obj) {
 }
 
 function getConfig() {
-  if (!cache) cache = deepMerge(DEFAULTS, {});
-  // 返回深拷贝：防止业务代码持有单例引用并绕过 saveConfig 直接变异。
+  if (!cache) cache = cloneConfig(DEFAULTS);
+
   return cloneConfig(cache);
 }
 
+function getCredentialDecryptStatus() {
+  const cfg = cache || DEFAULTS;
+  const tr = cfg.translate || {};
+  const hasTranslateKey = Boolean(tr.apiKey)
+    || Object.values(tr.credentials || {}).some(Boolean)
+    || Object.values(tr.providerKeys || {}).some(Boolean);
+  return {
+    tokenFailed: credentialDecryptState.token && !cfg.parser?.mineruToken,
+    apiKeyFailed: credentialDecryptState.apiKey && !hasTranslateKey
+  };
+}
+
+function publicConfig(config = getConfig()) {
+  const result = cloneConfig(config);
+  const tr = result.translate;
+  tr.apiKey = tr.apiKey ? STORED_KEY : '';
+  tr.credentials = {};
+  tr.providerKeys = Object.fromEntries(Object.entries(tr.providerKeys || {}).map(([id, key]) => [id, key ? STORED_KEY : '']));
+  result.parser.mineruToken = result.parser.mineruToken ? STORED_KEY : '';
+  result.credentialDecrypt = getCredentialDecryptStatus();
+  return result;
+}
+
+function resolveCredentials(patch) {
+  const value = cloneConfig(patch || {});
+  const current = getConfig();
+  const tr = value.translate;
+  if (tr?.apiKey === STORED_KEY) {
+    const profile = current.translate.modelProfiles.find(p => tr.activeModelId ? p.id === tr.activeModelId
+      : tr.provider && tr.provider !== current.translate.provider ? p.provider === tr.provider : p.id === current.translate.activeModelId);
+    if (!profile || (tr.baseUrl && tr.baseUrl.replace(/\/+$/, '') !== profile.baseUrl.replace(/\/+$/, ''))) {
+      throw new Error('API 地址已改变，请重新填写密钥');
+    }
+    tr.apiKey = current.translate.credentials[profile.credentialId] || '';
+  }
+  for (const [id, key] of Object.entries(tr?.providerKeys || {})) {
+    if (key === STORED_KEY) tr.providerKeys[id] = current.translate.providerKeys[id] || '';
+  }
+  if (value.parser?.mineruToken === STORED_KEY) value.parser.mineruToken = current.parser.mineruToken;
+  return value;
+}
+
 function getConfigRef() {
-  // 仅供内部只读快照需要引用语义时使用，外部请用 getConfig()。
-  if (!cache) cache = deepMerge(DEFAULTS, {});
+
+  if (!cache) cache = cloneConfig(DEFAULTS);
   return cache;
 }
 
@@ -336,7 +557,18 @@ function sanitizePatch(patch) {
   if (!patch || typeof patch !== 'object') return {};
   const out = {};
   for (const [k, v] of Object.entries(patch)) {
-    if (CONFIG_SCHEMA.has(k)) out[k] = v;
+    if (CONFIG_SCHEMA.has(k)) {
+      if (['pet', 'parser', 'translate', 'output'].includes(k) && !isPlainObject(v)) {
+        throw new Error(`配置 ${k} 必须是对象`);
+      }
+      if (k === 'output' && v && typeof v === 'object' && !Array.isArray(v)) {
+        const output = { ...v };
+        delete output.layout;
+        out[k] = output;
+      } else {
+        out[k] = v;
+      }
+    }
     else console.warn(`[config] 忽略未知配置键：${k}`);
   }
   return out;
@@ -344,18 +576,37 @@ function sanitizePatch(patch) {
 
 function clampTranslate(cfg) {
   if (!cfg.translate) return;
-  // 存量迁移：旧默认 1.3 与越界值一律钳制回保真默认值 0.2。
+  cfg.translate.multimodal = cfg.translate.multimodal === true;
+
   const t = Number(cfg.translate.temperature);
   if (!Number.isFinite(t) || t < 0 || t > 1.5) cfg.translate.temperature = 0.2;
   else if (Math.abs(t - 1.3) < 1e-9) cfg.translate.temperature = 0.2;
+  for (const [key, min, max, fallback] of [
+    ['concurrency', 1, 16, 3], ['maxRetries', 0, 5, 3], ['chunkTokens', 64, 8192, 1200], ['contextWindow', 0, 10000000, 0]
+  ]) {
+    const value = Number(cfg.translate[key]);
+    cfg.translate[key] = Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
+  }
+  cfg.translate.targetLang = 'zh';
 }
 
 function saveConfig(patch) {
+  const previous = getConfig();
+  cache = cloneConfig(previous);
+  try {
+    return applyConfigPatch(resolveCredentials(patch));
+  } catch (error) {
+    cache = previous;
+    throw error;
+  }
+}
+
+function applyConfigPatch(patch) {
+  const previousProvider = getConfigRef().translate?.provider;
   const clean = sanitizePatch(patch);
   cache = deepMerge(getConfigRef(), clean);
   clampTranslate(cache);
 
-  // 保证 providerKeys 槽位完整同步
   if (patch.translate && patch.translate.providerKeys) {
     cache.translate.providerKeys = {
       ...(cache.translate.providerKeys || {}),
@@ -363,22 +614,69 @@ function saveConfig(patch) {
     };
   }
   if (cache.translate) {
+    migrateRemovedGemini(cache.translate);
     migrateRemovedProvider(cache.translate);
-    if (inferProvider(cache.translate.baseUrl) === 'deepseek' &&
-        ['deepseek-chat', 'deepseek-reasoner'].includes(cache.translate.model)) {
-      cache.translate.model = 'deepseek-flash';
-    }
     const curProv = cache.translate.provider || inferProvider(cache.translate.baseUrl);
     cache.translate.provider = curProv;
-    if (patch.translate && patch.translate.apiKey !== undefined) {
-      if (!cache.translate.providerKeys) cache.translate.providerKeys = {};
-      cache.translate.providerKeys[curProv] = patch.translate.apiKey;
-    } else if (cache.translate.providerKeys && cache.translate.providerKeys[curProv] !== undefined) {
-      cache.translate.apiKey = cache.translate.providerKeys[curProv] || '';
+
+    if (patch.translate) {
+      const profiles = cache.translate.modelProfiles || [];
+      const prov = patch.translate.provider || curProv;
+
+      let targetProfile = null;
+      if (patch.translate.activeModelId) {
+        targetProfile = profiles.find((p) => p.id === patch.translate.activeModelId);
+        if (!targetProfile) throw new Error('未找到指定模型档案');
+      }
+      if (!targetProfile && (!patch.translate.provider || patch.translate.provider === previousProvider)) {
+        targetProfile = profiles.find(p => p.id === cache.translate.activeModelId);
+      }
+      if (!targetProfile && prov) {
+        targetProfile = profiles.find((p) => p.provider === prov);
+      }
+      if (!targetProfile && prov) {
+        const std = STANDARD_PROFILES.find((p) => p.provider === prov);
+        if (std) {
+          targetProfile = JSON.parse(JSON.stringify(std));
+        } else {
+          targetProfile = {
+            id: `profile-${prov}-${Date.now().toString(36)}`,
+            displayName: patch.translate.model || `${prov} model`,
+            provider: prov,
+            baseUrl: patch.translate.baseUrl || '',
+            model: patch.translate.model || '',
+            credentialId: `credential-${prov}-main`
+          };
+        }
+        profiles.push(targetProfile);
+      }
+      if (!targetProfile) {
+        targetProfile = profiles.find((p) => p.id === cache.translate.activeModelId) || profiles[0];
+      }
+
+      if (targetProfile) {
+        cache.translate.activeModelId = targetProfile.id;
+        if (patch.translate.model) targetProfile.model = patch.translate.model;
+        if (patch.translate.baseUrl) targetProfile.baseUrl = patch.translate.baseUrl;
+        if (patch.translate.provider) targetProfile.provider = patch.translate.provider;
+        targetProfile.displayName = targetProfile.model;
+        if (patch.translate.apiKey !== undefined) {
+          if (!cache.translate.credentials) cache.translate.credentials = {};
+          cache.translate.credentials[targetProfile.credentialId] = patch.translate.apiKey;
+          if (prov) {
+            if (!cache.translate.providerKeys) cache.translate.providerKeys = {};
+            cache.translate.providerKeys[prov] = patch.translate.apiKey;
+          }
+        }
+      }
     }
+
+    migrateRemovedGemini(cache.translate);
+    syncActiveProjection(cache.translate);
   }
 
   if (!cache.output || typeof cache.output !== 'object') cache.output = {};
+  delete cache.output.layout;
   if (cache.output.content !== 'bilingual' && cache.output.content !== 'mono') {
     cache.output.content = 'mono';
   }
@@ -387,4 +685,126 @@ function saveConfig(patch) {
   return getConfig();
 }
 
-module.exports = { initStore, getConfig, getConfigRef, saveConfig, deepMerge, DEFAULTS, configFile, normalizeFormats, wasPlaintextFallback, clearPlaintextFallback };
+function listModelProfiles() {
+  const cfg = getConfig();
+  const tr = cfg.translate || {};
+  const activeId = tr.activeModelId || '';
+  const profiles = (tr.modelProfiles || []).map((p) => {
+    const key = tr.credentials?.[p.credentialId] || tr.providerKeys?.[p.provider] || (tr.activeModelId === p.id ? tr.apiKey : '') || '';
+    const keyMask = key ? (key.length > 8 ? `${key.slice(0, 3)}...${key.slice(-4)}` : '已配置') : '';
+    return {
+      id: p.id,
+      displayName: p.displayName || p.model,
+      provider: p.provider,
+      baseUrl: p.baseUrl,
+      model: p.model,
+      configured: Boolean(key),
+      hasKey: Boolean(key),
+      keyMask,
+      credentialId: p.credentialId,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt
+    };
+  });
+  return { profiles, activeModelId: activeId };
+}
+
+function activateModelProfile(profileId) {
+  const c = getConfig();
+  if (!c.translate) c.translate = {};
+  const profiles = c.translate.modelProfiles || [];
+  const found = profiles.find((p) => p.id === profileId);
+  if (!found) throw new Error(`未找到模型档案：${profileId}`);
+  c.translate.activeModelId = found.id;
+  syncActiveProjection(c.translate);
+  persist(c);
+  cache = c;
+  return { ok: true, activeProfile: found, config: getConfig() };
+}
+
+function saveModelProfile(profileData, newKey) {
+  const c = getConfig();
+  if (!c.translate) c.translate = {};
+  if (!Array.isArray(c.translate.modelProfiles)) c.translate.modelProfiles = [];
+  if (!c.translate.credentials) c.translate.credentials = {};
+
+  const id = profileData.id || `profile-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const displayName = String(profileData.displayName || profileData.model || '').trim();
+  if (!displayName) throw new Error('显示名称不能为空');
+  const baseUrl = String(profileData.baseUrl || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(baseUrl)) throw new Error('API 地址必须是以 http 或 https 开头的有效网址');
+  const model = String(profileData.model || '').trim();
+  if (!model) throw new Error('模型名称不能为空');
+  const provider = profileData.provider || inferProvider(baseUrl);
+  const credentialId = profileData.credentialId || `credential-${id}`;
+
+  if (typeof newKey === 'string' && newKey.trim()) {
+    c.translate.credentials[credentialId] = newKey.trim();
+  }
+
+  const existingIdx = c.translate.modelProfiles.findIndex((p) => p.id === id);
+  const now = Date.now();
+  const profileRecord = {
+    id,
+    displayName,
+    provider,
+    baseUrl,
+    model,
+    credentialId,
+    createdAt: existingIdx >= 0 ? (c.translate.modelProfiles[existingIdx].createdAt || now) : now,
+    updatedAt: now
+  };
+
+  if (existingIdx >= 0) {
+    c.translate.modelProfiles[existingIdx] = profileRecord;
+  } else {
+    c.translate.modelProfiles.push(profileRecord);
+  }
+
+  if (profileData.activate || c.translate.activeModelId === id || c.translate.modelProfiles.length === 1) {
+    c.translate.activeModelId = id;
+  }
+
+  syncActiveProjection(c.translate);
+  persist(c);
+  cache = c;
+  return { ok: true, profile: profileRecord, config: getConfig() };
+}
+
+function removeModelProfile(profileId) {
+  const c = getConfig();
+  if (!c.translate) c.translate = {};
+  const profiles = c.translate.modelProfiles || [];
+  if (profiles.length <= 1) {
+    throw new Error('模型库中至少需保留一个模型档案');
+  }
+  if (c.translate.activeModelId === profileId) {
+    throw new Error('无法删除当前激活的模型，请先切换到其他模型');
+  }
+  c.translate.modelProfiles = profiles.filter((p) => p.id !== profileId);
+  persist(c);
+  cache = c;
+  return { ok: true, profiles: listModelProfiles().profiles };
+}
+
+module.exports = {
+  initStore,
+  getConfig,
+  publicConfig,
+  resolveCredentials,
+  getConfigRef,
+  saveConfig,
+  deepMerge,
+  DEFAULTS,
+  configFile,
+  normalizeFormats,
+  wasPlaintextFallback,
+  clearPlaintextFallback,
+  getCredentialDecryptStatus,
+  inferProvider,
+  syncActiveProjection,
+  listModelProfiles,
+  activateModelProfile,
+  saveModelProfile,
+  removeModelProfile
+};

@@ -1,14 +1,14 @@
-/* ==========================================================================
-   PPtor · 桌宠界面
-   窗口是透明的，只有宠物与气泡真正接收鼠标事件；其余区域靠
-   setIgnoreMouseEvents 动态穿透，不会挡住桌面操作。
-   ========================================================================== */
-
 :root {
   --pet-w: 192px;
   --pet-h: 208px;
-  --pad-b: 16px; /* 宠物距窗口底边：上方菜单和对话框的固定锚点 */
-  --accent: #5b4dff;
+  --pad-b: 16px;
+  --accent: #515AAD;
+  --accent-hover: #454D98;
+  --accent-active: #3B4282;
+  --accent-light: rgba(81, 90, 173, 0.12);
+  --accent-ring: rgba(81, 90, 173, 0.16);
+  --accent-border: rgba(81, 90, 173, 0.45);
+  --accent-shadow: rgba(81, 90, 173, 0.35);
   --ink: #1f2328;
   --muted: #6b7280;
   --line: #e4e7ec;
@@ -34,7 +34,6 @@ html, body {
   cursor: default;
 }
 
-/* 默认穿透，只有 .interactive 才吃事件 */
 body { pointer-events: none; }
 .interactive { pointer-events: auto; }
 
@@ -42,8 +41,6 @@ body { pointer-events: none; }
 .window-hidden .sprite svg *,
 .window-hidden .sprite::before,
 .window-hidden .pet::after { animation-play-state: paused !important; }
-
-/* --------------------------------- 宠物 --------------------------------- */
 
 .pet {
   position: absolute;
@@ -60,7 +57,6 @@ body { pointer-events: none; }
 
 .pet.dragging { cursor: grabbing; }
 
-/* 宠物矢量画布：SVG 填满精灵区 */
 .sprite {
   position: relative;
   width: 100%;
@@ -73,8 +69,6 @@ body { pointer-events: none; }
   height: 100%;
   overflow: visible;
 }
-
-/* --------------------------- 幽灵本体与五官 --------------------------- */
 
 #ghost { transform-box: fill-box; transform-origin: 50% 88%; }
 
@@ -100,49 +94,37 @@ body { pointer-events: none; }
 .mouth-sad { fill: none; stroke: #2d2d3a; stroke-width: 3.5; stroke-linecap: round; }
 .mouth-flat { fill: none; stroke: #2d2d3a; stroke-width: 3.5; stroke-linecap: round; }
 
-/* 备用五官默认隐藏，按状态切换（用 visibility 不触发布局） */
 .eyes-happy, .eyes-x, .mouth-open, .mouth-sad, .mouth-flat { visibility: hidden; }
 
-/* ------------------------ 状态动画（data-anim 驱动） ------------------------ */
-
-/* 待机：呼吸漂浮 + 偶尔眨眼 */
 .sprite[data-anim="idle"] #ghost { animation: ghost-float 3.2s ease-in-out infinite; }
 .sprite[data-anim="idle"] .eye { animation: ghost-blink 4.6s ease-in-out infinite; }
 
-/* 解析/阅读：头部微倾，目光左右扫视 */
 .sprite[data-anim="parsing"] #ghost { animation: ghost-think 2.6s ease-in-out infinite; }
 .sprite[data-anim="parsing"] #face { animation: face-scan 2.6s ease-in-out infinite; }
 
-/* 思考（问答检索中）：目光上抬 + 慢漂 */
 .sprite[data-anim="review"] #ghost { animation: ghost-float 2.4s ease-in-out infinite; }
 .sprite[data-anim="review"] #face { transform: translateY(-2.5px); }
 
-/* 翻译中：轻快起伏 + 前倾，眯眼专注 + 平嘴 */
 .sprite[data-anim="translating"] #ghost { animation: ghost-work .9s ease-in-out infinite; }
 .sprite[data-anim="translating"] .eye { transform: scaleY(.6); }
 .sprite[data-anim="translating"] .mouth { visibility: hidden; }
 .sprite[data-anim="translating"] .mouth-flat { visibility: visible; }
 
-/* 整理译文：拉伸脉冲 */
 .sprite[data-anim="exporting"] #ghost { animation: ghost-export 1.2s ease-in-out infinite; }
 
-/* 等待确认：缓慢歪头 + 惊讶小圆嘴 */
 .sprite[data-anim="waiting"] #ghost { animation: ghost-wait 2.4s ease-in-out infinite; }
 .sprite[data-anim="waiting"] .mouth { visibility: hidden; }
 .sprite[data-anim="waiting"] .mouth-open { visibility: visible; }
 
-/* 完成：一跃而起（JS 600ms 后自动回待机） */
 .sprite[data-anim="jumping"] #ghost { animation: ghost-jump 1.1s ease-out 1; }
 .sprite[data-anim="complete"] #ghost { animation: ghost-jump 1.1s ease-out 1; }
 
-/* 失败：摇头 + 叉叉眼 + 难过嘴 */
 .sprite[data-anim="failed"] #ghost { animation: ghost-shake .5s ease-in-out 3; }
 .sprite[data-anim="failed"] .eyes { visibility: hidden; }
 .sprite[data-anim="failed"] .eyes-x { visibility: visible; }
 .sprite[data-anim="failed"] .mouth { visibility: hidden; }
 .sprite[data-anim="failed"] .mouth-sad { visibility: visible; }
 
-/* 已取消：褪色低垂 + 平嘴 + 暂停徽章 */
 .sprite[data-anim="cancelled"] #ghost { filter: saturate(.55); animation: ghost-wait 3.2s ease-in-out infinite; }
 .sprite[data-anim="cancelled"] .mouth { visibility: hidden; }
 .sprite[data-anim="cancelled"] .mouth-flat { visibility: visible; }
@@ -167,19 +149,14 @@ body { pointer-events: none; }
   pointer-events: none;
 }
 
-/* 抚摸：Q 弹压缩 */
 .sprite[data-anim="petting"] #ghost { animation: ghost-pet .72s ease-out 1; }
 
-/* 拖拽中：侧身悬浮 */
 .sprite[data-anim="dragging"] #ghost { animation: ghost-drag .5s ease-in-out infinite; }
 
-/* 奔跑（吃到怪东西的演出） */
 .sprite[data-anim="running"] #ghost { animation: ghost-run .55s ease-in-out infinite; }
 
-/* 打招呼 / 拖入悬停：雀跃弹跳 */
 .sprite[data-anim="waving"] #ghost { animation: ghost-wave .9s ease-in-out infinite; }
 
-/* 弯月眼通用：跳跃 / 完成 / 抚摸 / 招呼 */
 .sprite[data-anim="jumping"] .eyes,
 .sprite[data-anim="complete"] .eyes,
 .sprite[data-anim="petting"] .eyes,
@@ -284,14 +261,12 @@ body { pointer-events: none; }
   .sprite svg *, .pet.pet-petted::after, .phase-bar.is-indeterminate .bar-fill, .spin-icon { animation: none !important; }
 }
 
-/* --------------------------------- 气泡 --------------------------------- */
-
 .bubble {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
   bottom: calc(var(--pad-b) + var(--pet-h) + 14px);
-  /* 宽高都随内容自适应：短消息不撑满窗口，长文本在最大宽度处换行 */
+
   width: fit-content;
   min-width: 196px;
   max-width: calc(100% - 12px);
@@ -307,14 +282,15 @@ body { pointer-events: none; }
   z-index: 6;
 }
 
-/* 任务开始的进度卡与任务完成结果均收窄为当前桌宠窗口的一半。 */
 .bubble.task-dialog {
-  width: 50%;
+  width: 72%;
   min-width: 0;
-  max-width: 50%;
+  max-width: 72%;
 }
 
-/* 指向宠物的小尾巴 */
+.bubble.task-dialog .bubble-body { max-height: 90px; }
+.bubble.task-dialog .bubble-actions .btn { min-width: 0; padding: 0 5px; font-size: 11.5px; }
+
 .bubble::after {
   content: '';
   position: absolute;
@@ -366,8 +342,6 @@ body { pointer-events: none; }
 
 .bubble-actions:empty { display: none; }
 
-/* --------------------------------- 表单 --------------------------------- */
-
 .f-field {
   display: block;
   margin-bottom: 8px;
@@ -375,7 +349,6 @@ body { pointer-events: none; }
 
 .f-field:last-child { margin-bottom: 0; }
 
-/* 表单里的外链按钮：直达 Key / Token 申请页 */
 .link-btn {
   display: block;
   width: 100%;
@@ -421,7 +394,7 @@ select {
 input:focus, select:focus {
   background: #fff;
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(139, 123, 240, .16);
+  box-shadow: 0 0 0 3px var(--accent-ring, rgba(81, 90, 173, .16));
 }
 
 select {
@@ -460,8 +433,6 @@ select {
 
 .btn.ghost:hover { background: #e9ecf1; }
 
-/* --------------------------------- 进度 --------------------------------- */
-
 .progress {
   position: absolute;
   left: 25%;
@@ -488,6 +459,13 @@ select {
   font-size: 11.5px;
   font-weight: 650;
   color: var(--accent);
+}
+
+.progress-elapsed {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .progress-cancel {
@@ -557,8 +535,6 @@ select {
   cursor: default;
 }
 
-/* ------------------------------- 拖放高亮 ------------------------------- */
-
 .drop-veil {
   position: absolute;
   left: 50%;
@@ -571,7 +547,7 @@ select {
   align-items: center;
   justify-content: center;
   z-index: 10;
-  background: rgba(139, 123, 240, .10);
+  background: var(--accent-light, rgba(81, 90, 173, .10));
   border: 2px dashed var(--accent);
   border-radius: 20px;
   pointer-events: none;
@@ -594,10 +570,8 @@ select {
   color: #fff;
   background: var(--accent);
   border-radius: 999px;
-  box-shadow: 0 4px 14px rgba(139, 123, 240, .45);
+  box-shadow: 0 4px 14px var(--accent-shadow, rgba(81, 90, 173, .45));
 }
-
-/* ------------------------------- 滚动条 ------------------------------- */
 
 .bubble-body::-webkit-scrollbar { width: 8px; }
 
@@ -609,8 +583,6 @@ select {
   border-radius: 999px;
   background-clip: content-box;
 }
-
-/* --------------------------- 连通性测试动画与微型状态点 --------------------------- */
 
 .spin-icon {
   display: inline-block;
@@ -624,7 +596,6 @@ select {
   to { transform: rotate(360deg); }
 }
 
-/* 状态点：8px 肉眼可辨，配文字说明，不再只靠 hover tooltip */
 .status-dot-mini {
   display: inline-block;
   width: 8px;
@@ -658,7 +629,6 @@ select {
   box-shadow: 0 0 3px rgba(234, 179, 8, 0.85);
 }
 
-/* 刷新过程中状态灯为灰色 */
 .status-dot-mini.refreshing,
 .status-dot-mini.gray,
 .status-dot-mini.is-faded {
@@ -668,14 +638,12 @@ select {
   filter: none !important;
 }
 
-/* ------------------------------- 交互菜单栏 ------------------------------- */
-
 .menu-panel {
   position: absolute;
   width: 248px;
   left: 50%;
   transform: translateX(-50%);
-  /* 菜单固定显示在宠物头顶。 */
+
   top: auto;
   bottom: calc(var(--pad-b) + var(--pet-h) + 10px);
   overflow: visible;
@@ -740,7 +708,7 @@ select {
   border-color: var(--accent);
 }
 .menu-btn.primary:hover {
-  background: #7a67e8;
+  background: var(--accent-hover, #454D98);
 }
 .menu-btn.secondary {
   background: #f3f4f6;
@@ -786,6 +754,138 @@ select {
   margin-right: 4px;
 }
 
+.menu-model-selector {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  margin-right: 4px;
+}
+
+.menu-model-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 1px 4px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+  outline: none;
+  font-family: inherit;
+  transition: all 0.15s ease;
+}
+
+.menu-model-btn:hover {
+  background: #f3f4f6;
+  border-color: #e5e7eb;
+}
+
+.menu-model-btn:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-ring, rgba(81, 90, 173, 0.2));
+}
+
+.menu-model-btn .menu-item-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #111827;
+  margin-right: 2px;
+}
+
+.dropdown-caret {
+  font-size: 9px;
+  color: #9ca3af;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.menu-model-dropdown {
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  min-width: 130px;
+  max-width: 172px;
+  width: max-content;
+  max-height: 110px;
+  overflow-y: auto;
+  background: #ffffff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(16, 24, 40, 0.12);
+  z-index: 50;
+  padding: 2px 0;
+}
+
+.menu-model-dropdown::-webkit-scrollbar {
+  width: 3px;
+}
+.menu-model-dropdown::-webkit-scrollbar-thumb {
+  background: #d1d5db;
+  border-radius: 3px;
+}
+
+.menu-model-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3.5px 7px;
+  font-size: 11px;
+  color: var(--ink);
+  cursor: pointer;
+  outline: none;
+  transition: background 0.12s ease;
+}
+
+.menu-model-option:hover,
+.menu-model-option:focus {
+  background: var(--accent-light, rgba(81, 90, 173, 0.08));
+}
+
+.menu-model-option.is-active {
+  background: var(--accent-light, rgba(81, 90, 173, 0.14));
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.menu-model-option-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tag-nokey {
+  font-size: 9px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #fff0eb;
+  color: #c93b16;
+  border: 1px solid #fedbd1;
+  flex-shrink: 0;
+  margin-left: 6px;
+  line-height: 1.4;
+}
+
+.menu-model-loading,
+.menu-model-empty,
+.menu-model-error {
+  padding: 8px 10px;
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+}
+.menu-model-error {
+  color: #dc2626;
+}
+
 .menu-refresh-btn {
   display: inline-flex;
   align-items: center;
@@ -805,7 +905,7 @@ select {
 }
 .menu-refresh-btn:hover {
   color: var(--accent);
-  background: rgba(139, 123, 240, 0.1);
+  background: var(--accent-light, rgba(81, 90, 173, 0.1));
   transform: rotate(45deg);
 }
 .menu-refresh-btn:active {
@@ -821,14 +921,14 @@ select {
 .menu-link-btn {
   background: transparent;
   border: none;
-  color: #8b7bf0;
+  color: var(--accent);
   font-size: 11px;
   cursor: pointer;
   padding: 1px 3px;
   border-radius: 4px;
 }
 .menu-link-btn:hover {
-  background: rgba(139, 123, 240, 0.1);
+  background: var(--accent-light, rgba(81, 90, 173, 0.1));
   text-decoration: underline;
 }
 
@@ -839,7 +939,6 @@ select {
   font-size: 11px;
 }
 
-/* 标题与选项放同一行，不换行 */
 .menu-sub-row.inline {
   flex-direction: row;
   align-items: center;
@@ -906,9 +1005,9 @@ select {
   background: #e5e7eb;
 }
 .menu-chip:has(input:checked) {
-  background: rgba(139, 123, 240, 0.12);
-  border-color: rgba(139, 123, 240, 0.45);
-  color: #5d49db;
+  background: var(--accent-light, rgba(81, 90, 173, 0.12));
+  border-color: var(--accent-border, rgba(81, 90, 173, 0.45));
+  color: var(--accent);
   font-weight: 600;
 }
 .menu-chip input[type="checkbox"] {

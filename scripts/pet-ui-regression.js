@@ -1,8 +1,5 @@
 'use strict';
 
-/**
- * 桌宠 UI 交互检查。
- */
 const fs = require('node:fs');
 const path = require('node:path');
 const cp = require('node:child_process');
@@ -25,7 +22,6 @@ function read(rel) {
   return fs.readFileSync(path.join(ROOT, rel), 'utf8');
 }
 
-/** 宠物窗已拆分为多个经典脚本，拼接后做全文检查（与旧单文件行为一致） */
 const PET_FILES = [
   'src/renderer/pet/state.js',
   'src/renderer/pet/anim.js',
@@ -44,13 +40,17 @@ const config = read('src/main/config.js');
 const main = read('src/main/main.js');
 const tray = read('src/main/tray.js');
 const petWindow = read('src/main/pet/window.js');
+const preload = read('src/main/preload.js');
+const ipc = read('src/main/ipc/index.js');
 const drag = read('src/renderer/pet/drag.js');
 const petWindowGeometry = require(path.join(ROOT, 'src/main/pet/window.js'));
 
 console.log('[桌宠 UI] 右键连接状态');
-const presetSource = app.slice(app.indexOf('const PRESETS = {'), app.indexOf('/** MinerU Token 申请页 */'));
+const presetSource = app.slice(app.indexOf('const PRESETS = {'), app.indexOf('const MINERU_KEY_URL'));
 check('硅基流动不再出现在内置模型预设', !presetSource.includes('siliconflow'));
 check('默认配置不再保留硅基流动槽位', !config.includes("siliconflow: ''"));
+const outputDefaults = config.slice(config.indexOf('output: {'), config.indexOf('onboardingDone:'));
+check('默认输出配置不再包含排版选择字段', !/\blayout\s*:/.test(outputDefaults));
 check('首次配置 Key 会启动主进程连通性检测', app.includes('void api.checkModelConnectivity().catch(() => {})'));
 check('菜单测试状态从主进程事件实时更新', app.includes("case 'connectivity:start'") && app.includes("case 'connectivity:done'"));
 const showMenuSource = app.slice(app.indexOf('async function showMenuPanel()'), app.indexOf('function hideMenuPanel()'));
@@ -71,8 +71,10 @@ check('菜单固定在宠物头顶并完整显示，不用滚动条裁切选项'
   app.includes("classList.remove('dlg-below', 'menu-below', 'dlg-left', 'dlg-right')"));
 check('隐藏后托盘点击会恢复窗口、取消穿透并回到右下角',
   tray.includes("tray.on('click', () => ctx.onShowPet())") &&
-  main.includes('if (!win || win.isDestroyed())') && main.includes('if (win.isMinimized()) win.restore();') &&
-  main.includes('petWin.setIgnoreMouse(false);') && main.includes('petWin.moveToBottomRight();'));
+  main.includes('if (!win || win.isDestroyed())') &&
+  main.includes('petWin.showAtStartupPosition();') &&
+  petWindow.includes('function showAtStartupPosition()') &&
+  /petWindow\.show\(\);[\s\S]*?moveToBottomRight\(\);/.test(petWindow));
 check('穿透期间主进程持续命中宠物，避免鼠标事件锁死',
   app.includes('function onPetPointer') && app.includes('api.onPetPointer?.(onPetPointer)') &&
   read('src/main/pet/window.js').includes('startCursorWatch') &&
@@ -80,7 +82,7 @@ check('穿透期间主进程持续命中宠物，避免鼠标事件锁死',
 check('每次启动默认右下角，拖动不再被屏幕边缘钳制',
   petWindow.includes('function bottomRightPosition(size, displayWorkArea)') &&
   petWindow.includes('const pos = bottomRightPosition(size);') &&
-  petWindow.includes('petWindow.setPosition(nx, ny);') &&
+  petWindow.includes('petWindow.setBounds({ x: nx, y: ny, width: size.width, height: size.height });') &&
   !petWindow.includes('clampPetRect'));
 
 console.log('\n[桌宠几何] 右下角锚定宠物本体');
@@ -120,15 +122,29 @@ check('拖动使用 Pointer Capture 并统一处理结束事件',
   drag.includes('function onPetPointerUp') &&
   drag.includes('function onPetPointerCancel') &&
   drag.includes('function onPetLostPointerCapture'));
+const pointerMoveSource = drag.slice(drag.indexOf('function onPetPointerMove'), drag.indexOf('function finishPointerDrag'));
+check('拖动按起点提交目标位置，高频更新在渲染层逐帧合并',
+  pointerMoveSource.includes('api.dragTo(d.dx, d.dy)') &&
+  pointerMoveSource.includes('e.screenX - d.startX') &&
+  pointerMoveSource.includes('requestAnimationFrame') &&
+  preload.includes("ipcRenderer.send('pet:dragTo'") &&
+  preload.includes("ipcRenderer.sendSync('pet:dragEnd'") &&
+  ipc.includes('event.returnValue = petWin.dragEnd(delta?.dx, delta?.dy)') &&
+  petWindow.includes('return applyDragTarget();'));
+check('捕获提前释放时窗口仍可接收拖动，松手同步落到最终位置',
+  app.includes("window.addEventListener('pointermove', onPetPointerMove)") &&
+  app.includes("window.addEventListener('pointerup', onPetPointerUp)") &&
+  drag.includes('if (isDraggingPointer(e) && (e.buttons & 1)) return;') &&
+  drag.includes('api.dragEnd(d.moved ? d.lastX - d.startX : 0'));
 const shownActionSource = app.slice(app.indexOf("case 'pet:shown'"), app.indexOf("case 'wizard:translate'"));
 check('重新显示后主进程与渲染层会重新同步鼠标穿透状态',
   shownActionSource.includes('forceInteractive(true)') &&
   shownActionSource.includes('api.petPointer') &&
   shownActionSource.includes('onPetPointer'));
 check('主进程 moveBy 直接按增量移动，不做边界钳制',
-  petWindow.includes('const nx = Math.round(x + dx);') &&
-  petWindow.includes('const ny = Math.round(y + dy);') &&
-  petWindow.includes('petWindow.setPosition(nx, ny);') &&
+  petWindow.includes('const nx = Math.round(bounds.x + dx);') &&
+  petWindow.includes('const ny = Math.round(bounds.y + dy);') &&
+  petWindow.includes('petWindow.setBounds({ x: nx, y: ny, width: size.width, height: size.height });') &&
   !/function moveBy[\s\S]*?(?:Math\.max|Math\.min|clamp|workArea)/.test(petWindow));
 const onboardingSource = app.slice(app.indexOf('async function finishOnboarding()'), app.indexOf('async function pickFilesToTranslate()'));
 check('首次配置完成只显示可关闭提示，保留拖入论文即翻译',
@@ -140,12 +156,26 @@ check('首次配置完成只显示可关闭提示，保留拖入论文即翻译'
 check('完成结果取代进度卡，避免完成后多窗口叠加和处理中残留',
   app.includes('finishTask();') && !app.includes('finishTask({ keepVisible: true })') &&
   app.includes('taskDialog: true') && !app.includes('hideProgress: false'));
-check('任务进度与完成结果使用半宽卡片，并固定在宠物头上',
-  css.includes('.bubble.task-dialog') && css.includes('width: 50%;') &&
+check('进度卡有实时计时，完成结果保持紧凑并固定在宠物头上',
+  html.includes('id="progressElapsed"') && app.includes('setInterval(updateElapsedUI, 1000)') &&
+  app.includes('clearInterval(state.task.elapsedTimer)') &&
+  css.includes('.bubble.task-dialog') && css.includes('width: 72%;') &&
   css.includes('.progress {') && app.includes('function updateDialogPlacement()') &&
   app.includes("classList.remove('dlg-below', 'menu-below', 'dlg-left', 'dlg-right')"));
 check('菜单输出区在分隔线前显式闭合',
   /id="menuPickLib"[\s\S]*?<\/div>\s*<\/div>\s*<\/div>\s*<div class="menu-divider">/.test(html));
+check('修改输出设置只保存配置，不会拿上次文件自动强制重翻',
+  !app.includes('triggerRetypesetIfAvailable') &&
+  !read('src/renderer/pet/menu-panel.js').includes('startTranslate(files, true)'));
+check('输出排版设置已从桌宠菜单和向导摘要删除',
+  !html.includes('name="menuLayout"') &&
+  !html.includes('输出排版') &&
+  !read('src/renderer/pet/menu-panel.js').includes("input[name=\"menuLayout\"]") &&
+  !read('src/renderer/pet/wizards.js').includes("o.layout === 'faithful'"));
+check('重新投喂已翻译论文时提供 0 Token 新设置排版按钮',
+  app.includes('按新设置重新排版（0 Token）') &&
+  app.includes('needsRetypeset.map((d) => d.file)') &&
+  app.includes('startTranslate(needsRetypeset.map((d) => d.file), false, true)'));
 
 console.log('[桌宠 UI] 语义状态与互斥动画');
 for (const name of [
@@ -162,7 +192,7 @@ for (const name of [
   check(`${name} 状态入口存在`, app.includes(`'${name}'`) || app.includes(`"${name}"`));
 }
 check('任务动画有来源锁', app.includes("state.animSource === 'task'") && app.includes("opts.source !== 'task'"));
-check('进度事件只在任务存活时生效', app.includes('if (!e || !state.busy) return;'));
+check('进度按主进程任务身份建立和更新', app.includes('e.jobId !== state.task.jobId') && app.includes('if (!state.busy) return;'));
 check('异步 jumping 回调有 token 守卫', app.includes('state.animToken === token'));
 check('隐藏窗口暂停 CSS 动画', app.includes("window-hidden") && css.includes('animation-play-state: paused'));
 check('宠物动画由 data-anim 状态驱动（矢量幽灵）', app.includes("dataset.anim") && html.includes('id="petSvg"'));
@@ -171,35 +201,26 @@ check('环形进度 HUD 已移除（进度走进度条与状态动画）',
 
 console.log('\n[桌宠 UI] 取消与交互反馈');
 check('进度条有取消按钮', html.includes('id="cancelJob"'));
-check('取消请求走 preload 接口', app.includes('api.cancelJob()'));
+check('取消请求携带当前任务身份', app.includes('api.cancelJob(state.task.jobId)'));
 check('取消后显示独立状态', app.includes("title: '已取消'") && app.includes("setTaskAnimation('cancelled'"));
 check('拖入忙状态不会覆盖任务动画', app.includes("if (!state.busy) setAnim('waving'") && app.includes("is-busy"));
 check('抚摸有短暂反馈', app.includes('playPetting') && css.includes('.pet.pet-petted::after'));
-check('译文拖回先索引识别', app.includes('LIBRARY_DROP_EXTS') && app.includes('api.matchLibrary(file)'));
-check('未登记 PDF 仍保持批量翻译', app.includes('sourcePdfs.length') && app.includes('handleFiles(sourcePdfs)'));
+check('PDF 拖入直接进入批量翻译', app.includes('handleFiles(pdfs)'));
 
 console.log('\n[桌宠 UI] 回归探针');
 for (const name of ['setAnim', 'onProgress', 'showStatus', 'finish', 'cancel']) {
   check(`window.__ptTest.${name}`, app.includes(`  ${name}:`) || app.includes(`  ${name},`) || app.includes(`${name}:`));
 }
 
-console.log('\n[桌宠资源] 精灵图与 QA 预览');
-const petJson = JSON.parse(read('pets/paper-pet/pet.json'));
-const spritePath = path.join(ROOT, 'pets', 'paper-pet', petJson.spritesheetPath);
-const sprite = fs.readFileSync(spritePath);
-const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-check('pet.json 完整', !!(petJson.id && petJson.displayName && petJson.spritesheetPath));
-check('精灵图 PNG 合法', sprite.subarray(0, 8).equals(png));
-check('精灵图规格 1536×1872', sprite.readUInt32BE(16) === 1536 && sprite.readUInt32BE(20) === 1872);
-check('QA 状态预览存在', fs.existsSync(path.join(ROOT, 'pets', 'paper-pet', 'qa', 'states.png')));
-const qaHtmlPath = path.join(ROOT, 'pets', 'paper-pet', 'qa', 'states.html');
-check('QA 页面带中英文状态标签', fs.existsSync(qaHtmlPath) &&
-  /解析阅读/.test(fs.readFileSync(qaHtmlPath, 'utf8')) && /Export/.test(fs.readFileSync(qaHtmlPath, 'utf8')));
+console.log('\n[桌宠资源] SVG 小幽灵');
+check('不再加载旧精灵图资源', !app.includes('api.loadPet') && !preload.includes('loadPet:') && !ipc.includes("'pet:load'") &&
+  !fs.existsSync(path.join(ROOT, 'pets')));
+check('SVG 小幽灵包含主体与表情', html.includes('id="petSvg"') && html.includes('id="ghostBody"') && html.includes('id="face"'));
 check('取消与失败使用不同动画表现', app.includes("state.anim === 'jumping'") &&
   css.includes('[data-anim="failed"]') && css.includes('[data-anim="cancelled"]'));
 
 console.log('\n[桌宠代码] JavaScript 语法');
-for (const rel of [...PET_FILES, 'src/renderer/chat.js', 'src/main/pet/loader.js', 'scripts/make-default-pet.js']) {
+for (const rel of [...PET_FILES, 'src/main/tray.js']) {
   const r = cp.spawnSync(process.execPath, ['--check', path.join(ROOT, rel)], { encoding: 'utf8' });
   check(`${rel} 可解析`, r.status === 0, r.stderr && r.stderr.trim());
 }

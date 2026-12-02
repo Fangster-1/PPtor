@@ -1,9 +1,8 @@
 'use strict';
 
-/* 翻译任务状态机：进度条 + 阶段条 + 宠物动画 + 完成结果气泡 */
-
 function beginTask(files) {
   state.busy = true;
+  clearInterval(state.task.elapsedTimer);
   state.task = {
     runId: state.task.runId + 1,
     phase: 'prepare',
@@ -13,11 +12,27 @@ function beginTask(files) {
     phaseIndeterminate: true,
     message: files.length > 1 ? `准备处理 ${files.length} 篇论文…` : '准备处理论文…',
     waiting: false,
-    cancelRequested: false
+    cancelRequested: false,
+    startedAt: Date.now(),
+    elapsedTimer: null
   };
+  state.task.elapsedTimer = setInterval(updateElapsedUI, 1000);
+  updateElapsedUI();
   $('pet').classList.add('is-busy');
   $('dropVeil').classList.remove('is-busy');
   return state.task.runId;
+}
+
+function formatElapsed(ms) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(seconds / 60);
+  const parts = [Math.floor(minutes / 60), minutes % 60, seconds % 60];
+  return parts.slice(parts[0] ? 0 : 1).map((part) => String(part).padStart(2, '0')).join(':');
+}
+
+function updateElapsedUI() {
+  const el = $('progressElapsed');
+  if (el) el.textContent = formatElapsed(Date.now() - state.task.startedAt);
 }
 
 function taskIsActive(runId) {
@@ -32,8 +47,7 @@ function markTaskProgress(e) {
   if (!state.busy || !e) return;
   const previousPhase = state.task.phase;
   if (state.task.waiting) {
-    // 主进程可能在弹出确认框后又推送一条进度；只记住恢复点，
-    // 不要把 waiting 表情换回工作动画。
+
     if (e.stage) state.task.resumePhase = e.stage;
   } else {
     state.task.phase = e.stage || state.task.phase;
@@ -116,20 +130,23 @@ function restoreTaskProgress() {
 async function requestCancel() {
   if (!state.busy || state.task.cancelRequested) return;
   state.task.cancelRequested = true;
-  // 取消中单独状态：界面显示“正在取消…”，仅主进程回包后才置 cancelled/已取消
+
   state.task.phase = 'cancelling';
   state.task.message = '正在停止当前任务…';
   setTaskAnimation('cancelled', true);
   showProgress(state.task.progress, state.task.message, { keepBubble: true });
   updateStatusUI();
   try {
-    await api.cancelJob();
+    await api.cancelJob(state.task.jobId);
   } catch {
-    /* 任务结束时主进程可能已销毁，最终结果仍由 startJob 给出 */
+
   }
 }
 
 function showCancelled(partial) {
+  state.task.phase = 'cancelled';
+  state.task.message = '已取消';
+  updateStatusUI();
   setAnim('cancelled', { source: 'task', restart: true });
   const doneCount = Array.isArray(partial) ? partial.length : 0;
   const texts = doneCount
@@ -139,11 +156,13 @@ function showCancelled(partial) {
   if (doneCount && state.lastOutDir) {
     actions.push({ label: '打开文件夹', variant: 'primary', onClick: () => api.openPath(state.lastOutDir) });
   }
-  actions.push({ label: '知道了', variant: actions.length ? 'ghost' : 'primary', onClick: () => { hideBubble(); restoreAmbientAnimation(); drainPendingQueue(); } });
+  actions.push({ label: '知道了', variant: actions.length ? 'ghost' : 'primary', onClick: () => { hideBubble(); restoreAmbientAnimation(); } });
   renderBubble({ title: '已取消', texts, actions, taskDialog: true });
 }
 
 function finishTask({ keepVisible = false } = {}) {
+  clearInterval(state.task.elapsedTimer);
+  state.task.elapsedTimer = null;
   state.busy = false;
   state.task.waiting = false;
   state.askOpen = false;
@@ -153,38 +172,48 @@ function finishTask({ keepVisible = false } = {}) {
   if (!keepVisible) hideProgress();
 }
 
-function drainPendingQueue() {
-  if (!state.pendingQueue.length || state.busy) return;
-  const next = state.pendingQueue.shift();
-  if (next && next.length) {
-    say(`接着处理排队的 ${next.length} 篇…`, 3000);
-    setTimeout(() => handleFiles(next), 600);
-  }
-}
-
 function onCancelJobClick(e) {
   e.preventDefault();
   requestCancel();
 }
 
-async function startTranslate(files, force) {
-  const runId = beginTask(files);
-  let res;
+function promptModelReconfigure(files) {
+  state.pendingFiles = Array.isArray(files) && files.length ? files.slice() : null;
+  setAnim('failed', { source: 'task', restart: true });
+  showForm({
+    title: '模型名已失效',
+    text: state.modelCatalog?.message || '当前模型名不在接口返回的模型列表中，请重新配置模型后再翻译。',
+    fields: [],
+    submitLabel: '重新配置模型',
+    onSubmit: () => {
+      hideBubble();
+      wizardTranslate(false);
+    },
+    onCancel: () => {
+      state.pendingFiles = null;
+      hideBubble();
+      setAnim('idle');
+    }
+  });
+}
+
+async function startTranslate(files, force, reformat = false, retryIncomplete = false) {
   try {
-    hideBubble();
-    setTaskAnimation('parsing', true);
+    const result = await api.startJob({ files, force, reformat, retryIncomplete });
+    if (result.jobId) onJobResult(result);
+    if (!result.jobId) {
+      if (result.code === 'NO_API_KEY') promptSetup(files);
+      else if (result.code === 'MODEL_NAME_INVALID') promptModelReconfigure(files);
+      else if (!result.ok) say(result.message || '任务无法开始', 5000);
+    }
+  } catch (error) { say(error.message || '任务无法开始', 5000); }
+}
 
-    const count = files.length;
-    showProgress(0, count > 1 ? `准备吃下 ${count} 篇论文…` : `准备吃下《${basename(files[0])}》…`);
-
-    res = await api.startJob({ files, force });
-  } catch (err) {
-    res = { ok: false, message: err.message || String(err) };
-  }
-
-  if (!taskIsActive(runId)) return;
+function onJobResult(res) {
+  if (!state.busy || (res.jobId && state.task.jobId !== res.jobId)) return;
+  const files = state.task.files || [];
   const cancelled = state.task.cancelRequested || (res && (res.message === '已取消' || res.cancelled));
-  // 完成结果是唯一的终态窗口；必须立即收起进度卡，避免叠层和“处理中”残留。
+
   finishTask();
 
   if (cancelled) {
@@ -202,17 +231,18 @@ async function startTranslate(files, force) {
     api.saveConfig({ lastFiles: state.lastTranslatedFiles }).catch(() => {});
     const jumpAnim = res.failed ? 'failed' : 'jumping';
     setAnim(jumpAnim, { source: 'task', restart: true });
-    // 完成动画保持到用户确认：延迟回 idle，不再 600ms 闪回
+
     showBatchResult(res);
-    // 排队任务自动续跑
-    if (state.pendingQueue.length) {
-      setTimeout(drainPendingQueue, 800);
-    }
     return;
   }
 
   if (res && res.code === 'NO_API_KEY') {
     promptSetup(files);
+    return;
+  }
+
+  if (res && res.code === 'MODEL_NAME_INVALID') {
+    promptModelReconfigure(files);
     return;
   }
 
@@ -230,7 +260,18 @@ async function startTranslate(files, force) {
 }
 
 function onProgress(e) {
-  if (!e || !state.busy) return;
+  if (!e) return;
+  if (e.stage === 'queued') {
+    const label = $('progressText');
+    if (label) label.textContent = e.message;
+    return;
+  }
+  if (e.jobId && e.jobId !== state.task.jobId) {
+    beginTask(e.files || [e.fileName || '论文']);
+    state.task.jobId = e.jobId;
+    state.task.files = e.files || [];
+  }
+  if (!state.busy) return;
   if (e.stage === 'error') {
     if (state.task.cancelRequested || /已取消|cancel/i.test(String(e.message || ''))) {
       state.task.phase = 'cancelled';
@@ -259,27 +300,31 @@ function onProgress(e) {
 }
 
 function showBatchResult(res) {
-  const secs = Math.max(1, Math.round((res.elapsedMs || 0) / 1000));
+  const elapsed = formatElapsed(res.elapsedMs || 0);
   const done = (res.results || []).filter((r) => !r.skipped && r.outDir);
 
   const texts = [];
+  if (res.segmentFailures) texts.push(`有 ${res.segmentFailures} 段未通过翻译检查，已保留原文。重新拖入后可选择补译，复用通过检查的缓存。`);
+  if (res.parseWarningCount) texts.push(`有 ${res.parseWarningCount} 项解析提示，请对照原文检查。`);
 
   if (done.length) {
     const isAllReExport = done.every((r) => r.isReExport);
     const anyReExport = done.some((r) => r.isReExport);
     if (isAllReExport) {
-      texts.push(`极速导出完成！${done.length} 篇（0 Token 消耗），用时 ${secs} 秒。`);
+      texts.push(`已导出 ${done.length} 篇 · ${elapsed} · 0 Token`);
     } else if (anyReExport) {
-      texts.push(`任务完成！${done.length} 篇（含免重翻极速导出），用时 ${secs} 秒。`);
+      texts.push(`完成 ${done.length} 篇 · ${elapsed}（含免重翻）`);
     } else {
-      texts.push(`吐出来了！${done.length} 篇，用时 ${secs} 秒。`);
+      texts.push(`完成 ${done.length} 篇 · ${elapsed}`);
     }
-    for (const r of done.slice(0, 5)) {
-      texts.push(`《${r.title || r.sourceName || r.name}》`);
+    const timed = done.filter((r) => r.stats?.timingsMs);
+    if (timed.length) {
+      const sum = (key) => timed.reduce((total, r) => total + (r.stats.timingsMs[key] || 0), 0);
+      texts.push(`解析 ${formatElapsed(sum('parse'))} · 模型 ${formatElapsed(sum('translate'))} · 导出 ${formatElapsed(sum('export'))}`);
     }
-    if (done.length > 5) texts.push(`…共 ${done.length} 篇`);
+    if (done.length === 1) texts.push(`《${done[0].title || done[0].sourceName || done[0].name}》`);
   } else {
-    texts.push(`这次没吃成…用时 ${secs} 秒。`);
+    texts.push(`${res.skipped ? '沿用已有译文' : '这次没吃成'} · ${elapsed}`);
   }
 
   if (res.skipped) {
@@ -288,9 +333,10 @@ function showBatchResult(res) {
   }
   if (res.failed) {
     texts.push(`失败 ${res.failed} 篇：`);
-    for (const failure of res.failures || []) {
+    for (const failure of (res.failures || []).slice(0, 2)) {
       texts.push(`${failure.name}\n${failure.message || '未知错误'}`);
     }
+    if (res.failed > 2) texts.push(`另有 ${res.failed - 2} 篇失败`);
   }
 
   const actions = [];
@@ -298,7 +344,7 @@ function showBatchResult(res) {
   if (done.length) {
     const first = done[0];
     actions.push({
-      label: done.length > 1 ? `打开第一篇译文（共 ${done.length} 篇）` : '打开译文',
+      label: done.length > 1 ? '打开首篇' : '打开译文',
       variant: 'primary',
       onClick: () => {
         const files = first.files || [];
@@ -309,7 +355,7 @@ function showBatchResult(res) {
       }
     });
     actions.push({
-      label: done.length > 1 ? '打开文档库' : '打开文件夹',
+      label: done.length > 1 ? '文档库' : '文件夹',
       onClick: () => api.openPath(first.outDir)
     });
   } else {
@@ -324,14 +370,12 @@ function showBatchResult(res) {
     });
   }
 
-  if (res.succeeded) {
-    actions.push({ label: '论文问答…', onClick: () => { hideProgress(); void api.chatToggle().catch(() => {}); } });
-  } else if (done.length) {
+  if (!res.succeeded && done.length) {
     actions.push({ label: '收起', onClick: () => { hideBubble(); hideProgress(); setAnim('idle'); } });
   }
 
   renderBubble({
-    title: res.failed ? (done.length ? '部分翻译失败' : '翻译失败') : '任务完成',
+    title: res.failed ? (done.length ? '部分翻译失败' : '翻译失败') : res.segmentFailures ? '部分内容未译' : '任务完成',
     texts,
     actions,
     taskDialog: true

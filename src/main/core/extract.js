@@ -1,23 +1,46 @@
 'use strict';
 
-/**
- * 纯本地格式解析器（从 registry.js 拆出，供 0 Token 快照补全复用）：
- *  - extractMarkdownFromHtml：轻量离线 HTML → Markdown
- *  - extractMarkdownFromDocx：纯本地 Word(.docx) → 富文本 Markdown（含内嵌媒体图片）
- *  - extractTextFromPdf：纯本地 PDF 文本流提取（FlateDecode + Tj/TJ）
- */
 const path = require('node:path');
-const zlib = require('node:zlib');
 
-/**
- * 轻量离线 HTML 转 Markdown（供 0 Token 补全快照使用）
- */
 function extractMarkdownFromHtml(html) {
   if (!html || typeof html !== 'string') return '';
   const m = html.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
   let content = m ? m[1] : html;
 
   content = content.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+
+  const { decodeHtmlEntities } = require('./markdown');
+  const math = [];
+  const katexStart = /<span\b[^>]*class="katex"[^>]*>/gi;
+  let match;
+  while ((match = katexStart.exec(content))) {
+    const tags = /<\/?span\b[^>]*>/gi;
+    tags.lastIndex = match.index + match[0].length;
+    let depth = 1;
+    let end = tags.lastIndex;
+    let tag;
+    while (depth && (tag = tags.exec(content))) {
+      depth += /^<\/span/i.test(tag[0]) ? -1 : 1;
+      end = tags.lastIndex;
+    }
+    if (depth) continue;
+    const block = content.slice(match.index, end);
+    const annotation = block.match(/<annotation\b[^>]*encoding="application\/x-tex"[^>]*>([\s\S]*?)<\/annotation>/i);
+    if (!annotation) continue;
+    const delimiter = /<math\b[^>]*display="block"/i.test(block) ? '$$' : '$';
+    const tex = decodeHtmlEntities(annotation[1]);
+    const restored = delimiter === '$$' ? `\n\n$$${tex}$$\n\n` : `$${tex}$`;
+    math.push(restored);
+    const token = `\uE102${math.length - 1}\uE103`;
+    content = content.slice(0, match.index) + token + content.slice(end);
+    katexStart.lastIndex = match.index + token.length;
+  }
+
+  const tables = [];
+  content = content.replace(/<table\b[^>]*>[\s\S]*?<\/table>/gi, (table) => {
+    tables.push(table);
+    return `\n\n\uE100${tables.length - 1}\uE101\n\n`;
+  });
 
   content = content.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, level, text) => {
     return `\n\n${'#'.repeat(Number(level))} ${text.replace(/<[^>]+>/g, '').trim()}\n\n`;
@@ -46,12 +69,12 @@ function extractMarkdownFromHtml(html) {
   content = content.replace(/<br\s*\/?>/gi, '\n');
   content = content.replace(/<\/?[^>]+(>|$)/g, '');
 
-  return content.replace(/\n{3,}/g, '\n\n').trim();
+  return decodeHtmlEntities(content)
+    .replace(/\uE100(\d+)\uE101/g, (_m, index) => tables[Number(index)])
+    .replace(/\uE102(\d+)\uE103/g, (_m, index) => math[Number(index)])
+    .replace(/\n{3,}/g, '\n\n').trim();
 }
 
-/**
- * 纯本地离线从 Word (.docx) 提取富文本 Markdown（包含段落、标题、表格与内嵌媒体图片），0 Token 消耗！
- */
 function extractMarkdownFromDocx(docxBuffer) {
   if (!docxBuffer || !Buffer.isBuffer(docxBuffer)) return '';
   try {
@@ -83,6 +106,51 @@ function extractMarkdownFromDocx(docxBuffer) {
     }
 
     const xml = docEntry.data.toString('utf8');
+    const { decodeHtmlEntities } = require('./markdown');
+    const mathToTex = (mathXml) => {
+      const tree = { name: '', children: [] };
+      const stack = [tree];
+      for (const token of mathXml.match(/<[^>]+>|[^<]+/g) || []) {
+        if (token.startsWith('</')) { stack.pop(); continue; }
+        if (token.startsWith('<')) {
+          const node = { name: (token.match(/^<([\w:]+)/) || [])[1], tag: token, children: [] };
+          stack[stack.length - 1].children.push(node);
+          if (!token.endsWith('/>')) stack.push(node);
+        } else stack[stack.length - 1].children.push(decodeHtmlEntities(token));
+      }
+      const tex = (node) => {
+        if (typeof node === 'string') return node;
+        const child = name => tex(node.children.find(c => c.name === `m:${name}`) || { children: [] });
+        const all = () => node.children.map(tex).join('');
+        if (/Pr$/.test(node.name || '')) return '';
+        if (node.name === 'm:f') return `\\frac{${child('num')}}{${child('den')}}`;
+        if (node.name === 'm:sSub') return `{${child('e')}}_{${child('sub')}}`;
+        if (node.name === 'm:sSup') return `{${child('e')}}^{${child('sup')}}`;
+        if (node.name === 'm:sSubSup') return `{${child('e')}}_{${child('sub')}}^{${child('sup')}}`;
+        if (node.name === 'm:rad') return `\\sqrt${child('deg') ? `[${child('deg')}]` : ''}{${child('e')}}`;
+        if (node.name === 'm:d') {
+          const props = node.children.find(c => c.name === 'm:dPr');
+          const char = (name, fallback) => (props?.children.find(c => c.name === `m:${name}`)?.tag.match(/m:val="([^"]*)"/) || [null, fallback])[1];
+          const open = decodeHtmlEntities(char('begChr', '('));
+          const close = decodeHtmlEntities(char('endChr', ')'));
+          const delimiter = value => value === '{' || value === '}' ? `\\${value}` : value;
+          return `${delimiter(open)}${child('e')}${delimiter(close)}`;
+        }
+        return all();
+      };
+      return tex(tree);
+    };
+    const paragraphContent = block => [...block.matchAll(/<m:oMath\b[\s\S]*?<\/m:oMath>|<a:blip\b[^>]*>|<w:t\b[^>]*>[\s\S]*?<\/w:t>|<w:(?:br|tab)\b[^>]*\/>/gi)].map(item => {
+      const token = item[0];
+      if (token.startsWith('<m:oMath')) return `$${mathToTex(token)}$`;
+      if (token.startsWith('<a:blip')) {
+        const id = (token.match(/r:embed="([^"]+)"/) || [])[1];
+        const image = mediaMap.get(relsMap.get(id));
+        return image ? ` ![图片](${image}) ` : '';
+      }
+      if (/^<w:(br|tab)\b/.test(token)) return ' ';
+      return decodeHtmlEntities(token.replace(/<[^>]+>/g, ''));
+    }).join('');
     const blockMatches = xml.matchAll(/<(w:p|w:tbl)\b[\s\S]*?<\/\1>/gi);
     const lines = [];
 
@@ -98,19 +166,7 @@ function extractMarkdownFromDocx(docxBuffer) {
         else if (style.includes('heading2')) prefix = '## ';
         else if (style.includes('heading3')) prefix = '### ';
 
-        const blipMatch = blockXml.match(/<a:blip\b[^>]*r:embed="([^"]+)"/i);
-        if (blipMatch) {
-          const rId = blipMatch[1];
-          const mediaPath = relsMap.get(rId);
-          const dataUri = mediaPath ? mediaMap.get(mediaPath) : null;
-          if (dataUri) {
-            lines.push(`![图片](${dataUri})`);
-            continue;
-          }
-        }
-
-        const textMatches = blockXml.match(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/gi) || [];
-        const text = textMatches.map((t) => t.replace(/<[^>]+>/g, '')).join('');
+        const text = paragraphContent(blockXml);
         if (text.trim()) {
           lines.push(prefix ? `${prefix}${text.trim()}` : text.trim());
         }
@@ -121,8 +177,9 @@ function extractMarkdownFromDocx(docxBuffer) {
           const cellMatches = rm.match(/<w:tc\b[\s\S]*?<\/w:tc>/gi) || [];
           const cells = [];
           for (const cm of cellMatches) {
-            const tMatches = cm.match(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/gi) || [];
-            cells.push(tMatches.map((t) => t.replace(/<[^>]+>/g, '')).join('').trim());
+            cells.push(paragraphContent(cm).trim().replace(/\|/g, '\\|'));
+            const span = Number((cm.match(/<w:gridSpan\b[^>]*w:val="(\d+)"/) || [null, 1])[1]);
+            for (let column = 1; column < span; column++) cells.push('');
           }
           if (cells.length > 0) {
             tableRows.push(cells);
@@ -130,8 +187,7 @@ function extractMarkdownFromDocx(docxBuffer) {
         }
         if (tableRows.length > 0) {
           const header = tableRows[0];
-          lines.push(`| ${header.join(' | ')} |`);
-          lines.push(`| ${header.map(() => '---').join(' | ')} |`);
+          lines.push(`| ${header.join(' | ')} |\n| ${header.map(() => '---').join(' | ')} |`);
           for (let r = 1; r < tableRows.length; r++) {
             lines.push(`| ${tableRows[r].join(' | ')} |`);
           }
@@ -146,61 +202,4 @@ function extractMarkdownFromDocx(docxBuffer) {
   }
 }
 
-/**
- * 纯本地离线从 PDF 字节流中提取文本内容（支持 FlateDecode 流解压与 Tj/TJ 字符提取），0 Token 消耗！
- */
-function extractTextFromPdf(pdfBuffer) {
-  if (!pdfBuffer || !Buffer.isBuffer(pdfBuffer)) return '';
-  try {
-    const raw = pdfBuffer.toString('latin1');
-    const streamMatches = raw.matchAll(/stream[\r\n]+([\s\S]*?)[\r\n]+endstream/g);
-    const textChunks = [];
-
-    for (const sm of streamMatches) {
-      let streamData = Buffer.from(sm[1], 'latin1');
-      try {
-        streamData = zlib.inflateSync(streamData);
-      } catch {
-        // 非 FlateDecode 流保持原样
-      }
-
-      const content = streamData.toString('utf8');
-      if (!content.includes('Tj') && !content.includes('TJ')) continue;
-
-      // 提取 [(str1) -10 (str2)] TJ
-      const arrayMatches = content.matchAll(/\[(.*?)\]\s*TJ/g);
-      for (const am of arrayMatches) {
-        const parts = am[1].match(/\(([^)]+)\)/g) || [];
-        const line = parts.map((p) => p.slice(1, -1)).join('');
-        if (line.trim()) textChunks.push(line.trim());
-      }
-
-      // 提取 (str) Tj
-      const tjMatches = content.matchAll(/\(([^)]+)\)\s*Tj/g);
-      for (const tm of tjMatches) {
-        if (tm[1].trim()) textChunks.push(tm[1].trim());
-      }
-
-      // 提取 <00410042> Tj (UTF-16BE)
-      const hexMatches = content.matchAll(/<([0-9a-fA-F]{4,})>\s*Tj/g);
-      for (const hm of hexMatches) {
-        try {
-          const hexBuf = Buffer.from(hm[1], 'hex');
-          const decoded = hexBuf.toString('utf16be');
-          if (decoded.trim()) textChunks.push(decoded.trim());
-        } catch {
-          /* ignore */
-        }
-      }
-    }
-
-    if (textChunks.length > 0) {
-      return textChunks.join('\n\n');
-    }
-  } catch (err) {
-    console.warn('[extract] 从 PDF 提取文本失败：', err.message);
-  }
-  return '';
-}
-
-module.exports = { extractMarkdownFromHtml, extractMarkdownFromDocx, extractTextFromPdf };
+module.exports = { extractMarkdownFromHtml, extractMarkdownFromDocx };

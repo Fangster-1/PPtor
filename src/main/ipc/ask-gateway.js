@@ -1,113 +1,78 @@
 'use strict';
 
-/**
- * 主进程 → 宠物气泡的确认问答网关（从 ipc.js 抽出）。
- * 把问题抛给宠物气泡，等用户在界面上点选（按序排队，支持超时与取消）。
- */
 const petWin = require('../pet/window');
+const { addCancelHandler } = require('../core/async');
 
 function createAskGateway() {
-  let pendingAsk = null;
-  const askQueue = [];
+  const queue = [];
+  let pending = null;
+  let closed = false;
+  let sequence = 0;
 
-  function pumpAskQueue() {
-    if (pendingAsk || !askQueue.length) return;
-    const item = askQueue.shift();
+  function pump() {
+    if (closed || pending || !queue.length) return;
+    const item = queue.shift();
     const win = petWin.getPetWindow();
-    if (!win || win.isDestroyed()) {
-      item.resolve(item.options[item.options.length - 1].value);
-      pumpAskQueue();
-      return;
-    }
-    // 任务可能由聊天窗发起；宠物隐藏时确认气泡无处安放，先按统一顺序召回。
-    // 已显示时不重置用户拖出的位置。
-    if (!win.isVisible()) {
-      try {
-        if (win.isMinimized()) win.restore();
-        petWin.setIgnoreMouse(false);
-        petWin.moveToBottomRight();
-        win.show();
-      } catch {
-        /* 显示失败仍按超时兜底 */
-      }
-    }
-    if (item.signal?.cancelled) {
+    if (item.signal?.cancelled || !win || win.isDestroyed()) {
       item.resolve('skip');
-      pumpAskQueue();
+      pump();
       return;
     }
-    const timer = setTimeout(() => {
-      if (pendingAsk === item) {
-        pendingAsk = null;
-        item.resolve(item.options[item.options.length - 1].value); // 超时按最后一项处理（通常是跳过）
-        pumpAskQueue();
-      }
-    }, item.timeoutMs);
+    if (!win.isVisible()) {
+      try { petWin.showAtStartupPosition(); } catch { item.resolve('skip'); pump(); return; }
+    }
 
-    const onCancel = () => {
-      if (pendingAsk === item) {
-        clearTimeout(timer);
-        pendingAsk = null;
-        item.resolve('skip');
-        pumpAskQueue();
-      }
-    };
+    pending = item;
+    let timer;
     let removeCancel = () => {};
-    try {
-      if (item.signal && typeof item.signal.addCancelHandler === 'function') {
-        removeCancel = item.signal.addCancelHandler(onCancel);
-      }
-    } catch { /* ignore */ }
-
-    pendingAsk = {
-      ...item,
-      resolve: (v) => {
-        clearTimeout(timer);
-        try { removeCancel(); } catch { /* ignore */ }
-        pendingAsk = null;
-        item.resolve(v);
-        pumpAskQueue();
-      }
+    const onClosed = () => settle('skip');
+    const settle = value => {
+      if (pending !== item) return;
+      pending = null;
+      clearTimeout(timer);
+      removeCancel();
+      win.removeListener?.('closed', onClosed);
+      item.resolve(value);
+      pump();
     };
-
-    win.webContents.send('pet:action', { action: 'ask', payload: { message: item.message, options: item.options, askId: item.askId } });
+    item.settle = settle;
+    timer = setTimeout(() => settle(item.options.at(-1).value), item.timeoutMs);
+    win.once?.('closed', onClosed);
+    removeCancel = addCancelHandler(item.signal, () => settle('skip'));
+    if (pending !== item) return;
+    try {
+      win.webContents.send('pet:action', { action: 'ask', payload: {
+        message: item.message, options: item.options, askId: item.askId
+      } });
+    } catch {
+      settle('skip');
+    }
   }
 
-  /** @returns {Promise<string>} 用户选择的 option.value */
-  function askViaPet({ message, options, timeoutMs = 180000, signal, askId }) {
-    return new Promise((resolve) => {
-      askQueue.push({ message, options, timeoutMs, signal, askId: askId || message.slice(0, 40), resolve });
-      pumpAskQueue();
+  function askViaPet({ message, options, timeoutMs = 180000, signal }) {
+    if (closed || signal?.cancelled) return Promise.resolve('skip');
+    const choices = options?.length ? options : [{ value: 'skip', label: '跳过' }];
+    return new Promise(resolve => {
+      queue.push({ message, options: choices, timeoutMs, signal, resolve, askId: 'ask-' + ++sequence });
+      pump();
     });
   }
 
-  /** 渲染层点了气泡里的按钮（ui:answer） */
-  function answer(value) {
-    if (pendingAsk) {
-      const r = pendingAsk.resolve;
-      r(String(value));
-    }
+  function answer(payload) {
+    if (!pending || payload?.askId !== pending.askId) return false;
+    const value = String(payload.value);
+    if (!pending.options.some(option => option.value === value)) return false;
+    pending.settle(value);
     return true;
   }
 
-  /** 退出阶段：排队与进行中的确认一律按跳过放行，避免退出悬挂 */
   function shutdown() {
-    if (pendingAsk) {
-      const ask = pendingAsk;
-      pendingAsk = null;
-      try {
-        ask.resolve('skip');
-      } catch {
-        /* 渲染窗口可能已经销毁 */
-      }
-    }
-    while (askQueue.length) {
-      const item = askQueue.shift();
-      try { item.resolve('skip'); } catch { /* ignore */ }
-    }
+    closed = true;
+    pending?.settle('skip');
+    for (const item of queue.splice(0)) item.resolve('skip');
   }
 
-  return { askViaPet, answer, shutdown, hasPending: () => !!pendingAsk };
+  return { askViaPet, answer, shutdown, hasPending: () => !!pending };
 }
 
 module.exports = { createAskGateway };

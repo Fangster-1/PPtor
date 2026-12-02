@@ -1,25 +1,9 @@
 'use strict';
 
-/* 拖动与鼠标穿透：Pointer Events 拖动窗口、点击宠物、动态穿透（setIgnoreMouseEvents） */
-
-let moveRafId = null;
-let pendingDx = 0;
-let pendingDy = 0;
-
-function flushPendingMove() {
-  if (moveRafId) {
-    cancelAnimationFrame(moveRafId);
-    moveRafId = null;
-  }
-  if (pendingDx !== 0 || pendingDy !== 0) {
-    api.moveBy(pendingDx, pendingDy);
-    pendingDx = 0;
-    pendingDy = 0;
-  }
-}
+let dragRaf = null;
 
 function updateIgnoreMouse(clientX, clientY) {
-  // 气泡或菜单展开时保持窗口可交互，不启用动态穿透
+
   if (overlayVisible()) {
     if (state.ignoring) {
       state.ignoring = false;
@@ -43,7 +27,6 @@ function forceInteractive(on) {
   api.setIgnoreMouse(!on);
 }
 
-/** 穿透期间由主进程采样的光标位置，用于重新命中宠物/已展开菜单。 */
 function onPetPointer({ x, y } = {}) {
   if (!Number.isFinite(x) || !Number.isFinite(y) || state.dragging) return;
   lastMouseClient.x = x;
@@ -54,10 +37,9 @@ function onPetPointer({ x, y } = {}) {
 function onPetPointerDown(e) {
   if (e.button !== 0 || (e.isPrimary === false && e.pointerType !== 'mouse')) return;
   if (isMenuPanelVisible()) hideMenuPanel();
-  flushPendingMove();
   const pet = e.currentTarget || $('pet');
   if (pet && typeof pet.setPointerCapture === 'function' && Number.isFinite(e.pointerId)) {
-    try { pet.setPointerCapture(e.pointerId); } catch { /* pointer may already be cancelled */ }
+    try { pet.setPointerCapture(e.pointerId); } catch {                                        }
   }
   state.dragging = {
     pointerId: e.pointerId,
@@ -67,8 +49,9 @@ function onPetPointerDown(e) {
     lastY: e.screenY,
     moved: false
   };
+  api.dragStart();
   $('pet').classList.add('dragging');
-  // 拖动开始即锁定为可交互，避免拖动中穿透检测反复开关窗口事件
+
   forceInteractive(true);
   if (!state.busy) setAnim('dragging', { source: 'interaction', restart: true });
   e.preventDefault();
@@ -91,33 +74,42 @@ function onPetPointerMove(e) {
     if (!state.busy && state.anim !== 'dragging') {
       setAnim('dragging', { source: 'interaction', restart: false });
     }
-    pendingDx += e.screenX - d.lastX;
-    pendingDy += e.screenY - d.lastY;
+    const dx = e.screenX - d.startX;
+    const dy = e.screenY - d.startY;
     d.lastX = e.screenX;
     d.lastY = e.screenY;
 
-    if (!moveRafId) {
-      moveRafId = requestAnimationFrame(() => {
-        moveRafId = null;
-        if (pendingDx !== 0 || pendingDy !== 0) {
-          api.moveBy(pendingDx, pendingDy);
-          pendingDx = 0;
-          pendingDy = 0;
-        }
+    d.dx = dx;
+    d.dy = dy;
+    if (dragRaf === null) {
+      dragRaf = requestAnimationFrame(() => {
+        dragRaf = null;
+        if (state.dragging === d) api.dragTo(d.dx, d.dy);
       });
     }
   }
 }
 
-/** pointerup / pointercancel / lostpointercapture 共用收尾，避免拖动状态卡死。 */
 function finishPointerDrag(e, allowClick) {
   if (!isDraggingPointer(e)) return;
   const d = state.dragging;
+  if (dragRaf !== null) cancelAnimationFrame(dragRaf);
+  dragRaf = null;
   $('pet').classList.remove('dragging');
   state.dragging = null;
+  if (d) {
+    if (allowClick && Number.isFinite(e.screenX) && Number.isFinite(e.screenY)) {
+      d.lastX = e.screenX;
+      d.lastY = e.screenY;
+    }
+    if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+      lastMouseClient.x = e.clientX;
+      lastMouseClient.y = e.clientY;
+    }
+    api.dragEnd(d.moved ? d.lastX - d.startX : 0, d.moved ? d.lastY - d.startY : 0);
+  }
 
   if (!d || !allowClick) {
-    flushPendingMove();
     if (d && d.moved && lastMouseClient.x >= 0) {
       updateIgnoreMouse(lastMouseClient.x, lastMouseClient.y);
     }
@@ -126,13 +118,12 @@ function finishPointerDrag(e, allowClick) {
     return;
   }
   if (d.moved) {
-    flushPendingMove();
-    // 拖动期间跳过了鼠标穿透检测，松手后按当前位置补算一次
+
     if (lastMouseClient.x >= 0) updateIgnoreMouse(lastMouseClient.x, lastMouseClient.y);
   } else {
     onPetClick();
   }
-  // 点击会播放完整的 petting 演出；拖动才在松手后恢复待机。
+
   if (d.moved && !state.busy) restoreAmbientAnimation();
 }
 
@@ -141,14 +132,16 @@ function onPetPointerUp(e) {
 }
 
 function onPetPointerCancel(e) {
+  if (isDraggingPointer(e) && e.pointerType === 'mouse' && (e.buttons & 1)) return;
   finishPointerDrag(e, false);
 }
 
 function onPetLostPointerCapture(e) {
+
+  if (isDraggingPointer(e) && (e.buttons & 1)) return;
   finishPointerDrag(e, false);
 }
 
-/* 对话框和菜单始终锚定在宠物头顶，不因拖动或屏幕边缘改变位置。 */
 function updateDialogPlacement() {
   document.documentElement.classList.remove('dlg-below', 'menu-below', 'dlg-left', 'dlg-right');
 }
@@ -160,7 +153,6 @@ function onPetClick() {
   }
   playPetting();
 
-  // 没配好 Key 时，点我 = 继续配置，不报告状态
   if (needsSetup()) {
     wizardTranslate(true);
     return;

@@ -1,10 +1,5 @@
 'use strict';
 
-/**
- * 原生右键菜单（已废弃：现用渲染层 HTML menuPanel 常驻面板）。
- * 保留仅供 pet:contextMenu 兼容与自动化调用，新功能请改 menuPanel。
- * @deprecated
- */
 const { Menu } = require('electron');
 
 const { getConfig, saveConfig } = require('./config');
@@ -16,19 +11,9 @@ const FORMATS = [
   ['html', '网页 HTML']
 ];
 
-const LAYOUTS = [
-  ['faithful', '按原论文格式排版'],
-  ['generic', '通用排版']
-];
-
 const CONTENTS = [
   ['bilingual', '双语对照'],
   ['mono', '只留译文']
-];
-
-const PARSER_MODES = [
-  ['cloud', '云端 API'],
-  ['local', '本地 MinerU']
 ];
 
 const TWO_ARROWS = '🗘';
@@ -47,9 +32,9 @@ function getModelMenuLabel(cfg, status, frame = 0) {
 }
 
 function getParserMenuLabel(cfg, status, frame = 0) {
-  const isLocal = cfg.parser?.mode === 'local';
-  const modeName = isLocal ? '本地 MinerU' : '云端 API';
-  if (!isLocal && !cfg.parser?.mineruToken) {
+  if (cfg.translate?.multimodal === true) return '  解析方式：模型视觉解析';
+  const modeName = 'MinerU';
+  if (!cfg.parser?.mineruToken) {
     return `  解析方式：${modeName}（未配置）`;
   }
   let dot = '🟢';
@@ -70,7 +55,7 @@ function buildPetMenu(ctx) {
     const next = new Set(getConfig().output.formats || ['pdf']);
     if (item.checked) next.add(key);
     else next.delete(key);
-    if (!next.size) next.add('pdf'); // 至少保留一种
+    if (!next.size) next.add('pdf');
     saveConfig({ output: { formats: [...next] } });
     ctx.onAction('refresh');
   };
@@ -79,11 +64,9 @@ function buildPetMenu(ctx) {
     { label: '翻译论文…', click: () => ctx.onAction('pickAndTranslate') },
     { type: 'separator' },
 
-    { label: '就译文提问…', click: () => ctx.onAction('qa:open') },
-    { type: 'separator' },
-
-    /* ---------------- 配置 ---------------- */
-    { label: '配置翻译模型…', click: () => ctx.onAction('wizard:translate') },
+{ label: '配置翻译模型…', click: () => ctx.onAction('wizard:translate') },
+    { label: '多模态翻译', type: 'checkbox', checked: cfg.translate?.multimodal === true,
+      click: (item) => ctx.onAction('multimodal:toggle', item.checked) },
     {
       label: getModelMenuLabel(cfg, modelStatus, spinFrame),
       enabled: !!cfg.translate?.apiKey,
@@ -95,26 +78,12 @@ function buildPetMenu(ctx) {
     },
     {
       label: getParserMenuLabel(cfg, parserStatus, spinFrame),
-      enabled: cfg.parser?.mode === 'local' || !!cfg.parser?.mineruToken,
+      enabled: cfg.translate?.multimodal !== true && !!cfg.parser?.mineruToken,
       click: () => ctx.onAction('testParserConnection')
     },
     { type: 'separator' },
 
-    /* ---------------- 输出 ---------------- */
-    {
-      label: '输出排版',
-      submenu: LAYOUTS.map(([value, label]) => ({
-        label,
-        type: 'radio',
-        checked: (cfg.output.layout || 'generic') === value,
-        click: () => {
-          saveConfig({ output: { layout: value } });
-          ctx.onAction('refresh');
-          ctx.onAction('toast', `排版已设为：${label}`);
-        }
-      }))
-    },
-    {
+{
       label: '输出内容',
       submenu: CONTENTS.map(([value, label]) => ({
         label,
@@ -157,4 +126,4 @@ function buildPetMenu(ctx) {
   ]);
 }
 
-module.exports = { buildPetMenu, FORMATS, LAYOUTS, CONTENTS };
+module.exports = { buildPetMenu, FORMATS, CONTENTS };

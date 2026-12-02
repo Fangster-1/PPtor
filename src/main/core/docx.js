@@ -1,11 +1,12 @@
 'use strict';
 
-/**
- * 将 Markdown 文档转换为 DOCX 格式
- */
+const { isReferencesHeading, endsReferences } = require('./paper-sections');
+const { isTableStart, isTableRow } = require('./markdown-table');
+const { openingFence, closesFence } = require('./code-fence');
 
 const {
   AlignmentType,
+  BuilderElement,
   Document,
   HeadingLevel,
   ImageRun,
@@ -21,6 +22,7 @@ const {
   MathCurlyBrackets,
   MathAngledBrackets,
   Packer,
+  PageOrientation,
   Paragraph,
   Table,
   TableCell,
@@ -31,11 +33,12 @@ const {
 const { imageSize } = require('image-size');
 
 const { dataUriToBuffer } = require('./assets');
-const { isCaptionText } = require('./markdown');
+const { isCaptionText, splitInlineListItems, decodeHtmlEntities, figureGroupColumns, isNumericTableCell, splitMarkdownTableRow, splitLongTextMath, inferHtmlTableHeaderRows, tableNeedsLandscape, renderMath, getKatexCss } = require('./markdown');
 const { CancelledError, isCancelled } = require('./errors');
 
 const UNSUPPORTED_DATA_URI_RE = /(data:image\/(?:webp|svg\+xml);base64,[A-Za-z0-9+/=]+)/gi;
 const IMAGE_CONVERSION_TIMEOUT_MS = 10000;
+const LANDSCAPE_IMAGE_WIDTH = 984;
 
 function sanitizeXmlText(value) {
   return String(value || '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '');
@@ -87,7 +90,7 @@ function withConversionTimeout(operation, timeoutMs, label, signal, onAbort) {
       try {
         if (typeof onAbort === 'function') onAbort();
       } catch {
-        /* 保留原始超时/取消错误 */
+
       }
       finish(reject, err);
     };
@@ -126,7 +129,7 @@ async function convertWithBrowserWindow(dataUri, mime, signal) {
     try {
       if (!win.isDestroyed()) win.destroy();
     } catch {
-      /* best effort */
+
     }
   };
   const html = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; font-src data:"></head><body><img id="source" src="${dataUri}"><script>window.__pptorReady = false; window.__pptorError = ''; const image = document.getElementById('source'); const markReady = () => { window.__pptorReady = true; }; image.addEventListener('load', markReady, { once: true }); image.addEventListener('error', () => { window.__pptorError = '图片解码失败'; }, { once: true }); if (image.complete && image.naturalWidth) markReady();</script></body></html>`;
@@ -188,8 +191,8 @@ async function convertUnsupportedImage(data, mime, signal) {
 
 function prepareImage(parsed) {
   if (!parsed || !parsed.data || !parsed.data.length) throw new Error('DOCX 图片数据为空');
-  if (imageType(parsed.mime)) return parsed;
-  // 嗅探常见图片格式文件头（魔数）
+  if (parsed.data.length > 32 * 1024 * 1024) throw new Error('DOCX 图片超过 32 MB');
+
   const buf = parsed.data;
   if (buf.length >= 4) {
     if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) {
@@ -212,22 +215,22 @@ function prepareImage(parsed) {
   throw new Error(`DOCX 图片尚未转换：${parsed.mime || '未知'}（请通过 markdownToDocx 导出）`);
 }
 
-function clampImageSize(data, mime) {
-  // Word 的 ImageRun 需要尺寸，但 data URI 本身不一定带尺寸。统一使用
-  // 论文友好的默认宽度；图片仍可在 Word 中自由缩放/替换。
+function clampImageSize(data, mime, maxWidthLimit, maxHeightLimit) {
+
   let width = 600;
   let height = 360;
   try {
     const size = imageSize(data);
+    if (size.width * size.height > 64000000) throw new RangeError('DOCX 图片像素超过安全上限');
     if (Number.isFinite(size.width) && Number.isFinite(size.height) && size.width > 0 && size.height > 0) {
-      const maxWidth = 560;
-      const maxHeight = 760;
+      const maxWidth = Number.isFinite(maxWidthLimit) && maxWidthLimit > 0 ? maxWidthLimit : 560;
+      const maxHeight = Number.isFinite(maxHeightLimit) && maxHeightLimit > 0 ? maxHeightLimit : 760;
       const scale = Math.min(1, maxWidth / size.width, maxHeight / size.height);
       width = Math.max(1, Math.round(size.width * scale));
       height = Math.max(1, Math.round(size.height * scale));
     }
-  } catch {
-    // 无法识别尺寸时使用小的保守尺寸，文档仍然可编辑且不会拉伸已知图片。
+  } catch (error) {
+    if (error instanceof RangeError) throw error;
   }
   return { width, height };
 }
@@ -266,7 +269,9 @@ const SYMBOL_MAP = {
   sum: '∑', prod: '∏', int: '∫', iint: '∬', iiint: '∭', oint: '∮',
   angle: '∠', perp: '⊥', parallel: '∥',
   prime: '′', dag: '†', ddag: '‡',
-  mid: '|', vert: '|', Vert: '‖', langle: '⟨', rangle: '⟩'
+  mid: '|', vert: '|', Vert: '‖', langle: '⟨', rangle: '⟩',
+  circ: '°', texteuro: '€', leqslant: '≤', geqslant: '≥', nleq: '≰', ngeq: '≱',
+  lesssim: '≲', gtrsim: '≳', ll: '≪', gg: '≫', asymp: '≈'
 };
 
 const FUNCTION_NAMES = new Set([
@@ -279,8 +284,8 @@ const FUNCTION_NAMES = new Set([
 ]);
 
 const TEXT_COMMANDS = new Set([
-  'text', 'mathrm', 'mathbf', 'mathit', 'textbf', 'bm',
-  'operatorname', 'boldsymbol', 'mathbb', 'mathcal',
+  'text', 'textup', 'texttt', 'mathtt', 'mathrm', 'mathbf', 'mathit', 'textbf', 'bm',
+  'operatorname', 'boldsymbol', 'mathbb', 'mathcal', 'mathsf',
   'rm', 'bf', 'it', 'sf', 'tt'
 ]);
 
@@ -308,8 +313,8 @@ function extractScriptArgument(str, startIdx) {
     return b ? { content: b.content, nextIdx: b.nextIdx } : null;
   }
   if (str[idx] === '\\') {
-    // 检查是否为 \mathrm h, \mathrm{h}, \mathbf x 等
-    const textCmdMatch = str.slice(idx).match(/^\\(mathrm|mathbf|mathit|textbf|bm|operatorname|boldsymbol|mathbb|mathcal|rm|bf|it|sf|tt)\b/i);
+
+    const textCmdMatch = str.slice(idx).match(/^\\(mathrm|mathbf|mathit|textbf|bm|operatorname|boldsymbol|mathbb|mathcal|mathsf|rm|bf|it|sf|tt)\b/i);
     if (textCmdMatch) {
       let afterCmd = idx + textCmdMatch[0].length;
       while (afterCmd < str.length && /\s/.test(str[afterCmd])) afterCmd++;
@@ -334,11 +339,6 @@ function extractScriptArgument(str, startIdx) {
   return { content: str[idx], nextIdx: idx + 1 };
 }
 
-/**
- * docx 的 MathRun / TextRun 构造后不暴露文本（读 .text 得到 undefined），
- * 而「合并相邻 Run」与「文本是否空白」判断都要读回文本。统一经工厂创建，
- * 把文本记在不可枚举属性上：不参与落盘 XML 序列化，只供内部逻辑读取。
- */
 function rememberText(run, text) {
   Object.defineProperty(run, 'text', {
     value: String(text),
@@ -357,7 +357,11 @@ function parseMathNodes(latex) {
   if (!latex) return [];
   const nodes = [];
   let i = 0;
-  const s = String(latex).trim();
+
+  const s = String(latex).trim()
+    .replace(/\s*\^\s*/g, '^')
+    .replace(/\s*_\s*/g, '_')
+    .replace(/\{\s*(-?\d+(?:\.\d+)?)\s*\}/g, '{$1}');
 
   function appendRun(text) {
     if (!text) return;
@@ -375,7 +379,6 @@ function parseMathNodes(latex) {
       continue;
     }
 
-    // 1. 转义命令
     if (s[i] === '\\') {
       const rest = s.slice(i);
 
@@ -383,6 +386,32 @@ function parseMathNodes(latex) {
         appendRun(' ');
         i += 2;
         continue;
+      }
+
+      if (/^\\[%&#$_{}]/.test(rest)) {
+        appendRun(s[i + 1]);
+        i += 2;
+        continue;
+      }
+
+      const accent = rest.match(/^\\(bar|hat|tilde|dot|ddot|vec|acute|grave|overline|underline)\b/);
+      if (accent) {
+        const marks = { bar: '\u0304', hat: '\u0302', tilde: '\u0303', dot: '\u0307', ddot: '\u0308', vec: '\u20d7', acute: '\u0301', grave: '\u0300', overline: '\u0305', underline: '\u0332' };
+        let cur = i + accent[0].length;
+        while (cur < s.length && /\s/.test(s[cur])) cur++;
+        let target = null;
+        if (s[cur] === '{') {
+          const brace = extractBraced(s, cur);
+          if (brace) target = { content: brace.content, nextIdx: brace.nextIdx };
+        } else if (cur < s.length && !/\s/.test(s[cur])) {
+          target = { content: s[cur], nextIdx: cur + 1 };
+        }
+        if (target) {
+          const plain = target.content.replace(/[\\{}]/g, '').trim();
+          appendRun((plain || '') + (marks[accent[1]] || ''));
+          i = target.nextIdx;
+          continue;
+        }
       }
       if (/^\\quad\b/.test(rest)) {
         appendRun('   ');
@@ -395,7 +424,6 @@ function parseMathNodes(latex) {
         continue;
       }
 
-      // 分数 \frac{num}{den}
       if (/^\\frac\b/.test(rest)) {
         let cur = i + 5;
         while (cur < s.length && /\s/.test(s[cur])) cur++;
@@ -419,7 +447,6 @@ function parseMathNodes(latex) {
         }
       }
 
-      // 开方 \sqrt[n]{...}：degree 保留为前置上标，避免静默丢弃三次根等信息
       if (/^\\sqrt\b/.test(rest)) {
         let cur = i + 5;
         while (cur < s.length && /\s/.test(s[cur])) cur++;
@@ -437,7 +464,7 @@ function parseMathNodes(latex) {
           const innerNodes = parseMathNodes(inner.content);
           const children = innerNodes.length ? innerNodes : [mathRun('')];
           if (degree && String(degree).trim()) {
-            // docx 的 MathRadical 不暴露 degree 槽位：前置保留原文，避免信息丢失
+
             appendRun(`[${String(degree).trim()}]`);
           }
           nodes.push(
@@ -450,8 +477,6 @@ function parseMathNodes(latex) {
         }
       }
 
-      // 文本与字体样式 \text{...}, \mathrm{...}, \mathbf{...}
-      // 支持命令与花括号之间允许空格，如 \mathrm { V I F }
       const textCmdMatch = rest.match(/^\\[a-zA-Z]+\s*\{/);
       if (textCmdMatch) {
         const cmd = textCmdMatch[0].slice(1).replace(/\s*\{$/, '');
@@ -461,10 +486,14 @@ function parseMathNodes(latex) {
           if (braced) {
             let content = braced.content;
             if (cmd === 'text' || cmd === 'textbf') {
-              appendRun(content);
+              appendRun(content.replace(/\\\^\s*\{\s*([A-Za-z])\s*\}/g, '$1\u0302'));
+          } else if (cmd === 'mathsf') {
+            content = content.trim();
+            nodes.push(...(content.includes('\\') ? parseMathNodes(content) : [mathRun(content)]));
             } else {
-              // 针对 \mathrm, \operatorname 等，压缩 MinerU OCR 产生的字符间空隙：V I F -> VIF
-              content = content.replace(/([a-zA-Z0-9])\s+(?=[a-zA-Z0-9])/g, '$1').trim();
+
+            content = content.replace(/([a-zA-Z0-9])\s+(?=[a-zA-Z0-9])/g, '$1');
+              content = content.trim();
               if (content.includes('\\')) {
                 nodes.push(...parseMathNodes(content));
               } else {
@@ -477,22 +506,22 @@ function parseMathNodes(latex) {
         }
       }
 
-      // 无花括号单字符/单命令样式：如 \mathrm h, \mathbf x, \mathrm \alpha
-      const unbracedCmdMatch = rest.match(/^\\(mathrm|mathbf|mathit|textbf|bm|operatorname|boldsymbol|mathbb|mathcal|rm|bf|it|sf|tt)\b/i);
+      const unbracedCmdMatch = rest.match(/^\\(textup|mathtt|mathrm|mathbf|mathit|textbf|bm|operatorname|boldsymbol|mathbb|mathcal|mathsf|rm|bf|it|sf|tt)\b/i);
       if (unbracedCmdMatch) {
         let afterCmd = i + unbracedCmdMatch[0].length;
         while (afterCmd < s.length && /\s/.test(s[afterCmd])) afterCmd++;
         if (afterCmd < s.length) {
           if (s[afterCmd] === '{') {
-            // 将由上面的有花括号逻辑处理，这里不拦截
+
           } else {
             const nextChar = s[afterCmd];
             if (/[a-zA-Z0-9]/.test(nextChar)) {
-              appendRun(nextChar);
+              if (unbracedCmdMatch[1].toLowerCase() === 'mathsf') nodes.push(mathRun(nextChar));
+              else appendRun(nextChar);
               i = afterCmd + 1;
               continue;
             } else if (nextChar === '\\') {
-              // 跳过此修饰命令，下一轮迭代处理随后的命令
+
               i = afterCmd;
               continue;
             }
@@ -500,7 +529,6 @@ function parseMathNodes(latex) {
         }
       }
 
-      // 左右括号成对处理 \left ... \right (支持任意空白及多种括号类型、支持嵌套)
       const leftMatch = rest.match(/^\\left\b\s*(\(|\[|\\\{|\\\}|\||\\\||\\langle|\.)/);
       if (leftMatch) {
         const leftDelim = leftMatch[1];
@@ -560,7 +588,7 @@ function parseMathNodes(latex) {
           i = rightMatch.end;
           continue;
         } else {
-          // 未匹配到 \right，平滑降级，输出左定界符，不输出字面 \left
+
           if (leftDelim !== '.') {
             appendRun(leftDelim === '\\{' ? '{' : leftDelim === '\\}' ? '}' : leftDelim);
           }
@@ -569,7 +597,6 @@ function parseMathNodes(latex) {
         }
       }
 
-      // 孤立 \right 降级处理
       const rightOrphanMatch = rest.match(/^\\right\b\s*(\)|\]|\\\}|\\\{|\||\\\||\\rangle|\.)/);
       if (rightOrphanMatch) {
         const rDelim = rightOrphanMatch[1];
@@ -580,7 +607,6 @@ function parseMathNodes(latex) {
         continue;
       }
 
-      // \bigl, \bigr, \Bigl, \Bigr 等尺寸修饰
       const bigMatch = rest.match(/^\\(?:big|Big|bigg|Bigg)[lr]?\s*([(\[\])/|]|\\[{}|])/i);
       if (bigMatch) {
         const bDelim = bigMatch[1];
@@ -589,20 +615,19 @@ function parseMathNodes(latex) {
         continue;
       }
 
-      // 转义 \{ 或 \}
       if (/^\\[{}]/.test(rest)) {
         appendRun(rest[1]);
         i += 2;
         continue;
       }
 
-      // 符号和函数名命令：未知命令保留原文 \cmd，避免剥反斜杠留裸名误导
       const cmdMatch = rest.match(/^\\[a-zA-Z]+/);
       if (cmdMatch) {
         const cmd = cmdMatch[0].slice(1);
         if (SYMBOL_MAP[cmd]) {
           appendRun(SYMBOL_MAP[cmd]);
           i += cmdMatch[0].length;
+          while (i < s.length && /\s/.test(s[i])) i++;
           continue;
         }
         if (FUNCTION_NAMES.has(cmd)) {
@@ -620,7 +645,6 @@ function parseMathNodes(latex) {
       continue;
     }
 
-    // 2. 上标 ^ 与 下标 _
     if (s[i] === '^' || s[i] === '_') {
       const firstIsSuper = s[i] === '^';
       const firstArg = extractScriptArgument(s, i + 1);
@@ -670,7 +694,6 @@ function parseMathNodes(latex) {
       }
     }
 
-    // 3. 大括号块 { ... }
     if (s[i] === '{') {
       const b = extractBraced(s, i);
       if (b) {
@@ -681,7 +704,6 @@ function parseMathNodes(latex) {
       }
     }
 
-    // 4. 普通字符
     appendRun(s[i]);
     i++;
   }
@@ -696,7 +718,7 @@ function latexToDocxMath(latex) {
   } else if (clean.startsWith('$') && clean.endsWith('$') && clean.length >= 2) {
     clean = clean.slice(1, -1).trim();
   }
-  // 环境兼容：equation/align/gather/multline/cases/matrix/aligned/bmatrix/pmatrix 均剥离外壳保留内容
+
   clean = clean
     .replace(/^\\begin\{(?:equation|align|gather|multline|cases|matrix|aligned|bmatrix|pmatrix|vmatrix)\*?\}/, '')
     .replace(/\\end\{(?:equation|align|gather|multline|cases|matrix|aligned|bmatrix|pmatrix|vmatrix)\*?\}$/, '')
@@ -706,7 +728,6 @@ function latexToDocxMath(latex) {
     .replace(/&/g, ' ')
     .trim();
 
-  // 提取并规范化公式编号 \tag{...} 或 \tag...，避免字面 \tag 残留在 Word 公式中
   let eqTag = null;
   clean = clean
     .replace(/\\tag\*?\s*\{([^}]+)\}/g, (_m, t) => {
@@ -724,7 +745,6 @@ function latexToDocxMath(latex) {
     clean = `${clean} \\qquad ${formattedTag}`;
   }
 
-  // 压缩数字间 OCR 伪空白：如 1 0 -> 10, 0 . 0 5 -> 0.05
   clean = clean.replace(/(\d)\s+(?=\d)/g, '$1');
   clean = clean.replace(/(\d)\s*\.\s*(\d)/g, '$1.$2');
 
@@ -769,6 +789,13 @@ function textRun(value, options = {}) {
 }
 
 const inlineBufferCache = new Map();
+const mathImageRuns = new WeakSet();
+const wideMathImageRuns = new WeakSet();
+const wideMathParagraphs = new WeakSet();
+function markWideMathParagraph(paragraph, runs) {
+  if ((runs || []).some(run => wideMathImageRuns.has(run))) wideMathParagraphs.add(paragraph);
+  return paragraph;
+}
 function decodeDataUriCached(uri) {
   let hit = inlineBufferCache.get(uri);
   if (!hit) {
@@ -788,14 +815,24 @@ function parseInlineRuns(text, defaultOptions = {}) {
   const source = String(text || '');
   const runs = [];
   let cursor = 0;
-  // 图片正则放宽到任意 src：data: 走嵌入，http(s) 降级为链接文本，不再静默变字面或抛错。
-  const tokenRe = /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)|!\[([^\]]*)\]\(([^\s)]+)(?:\s+"[^"]*")?\)|(<img\b[^>]*>)|\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/gi;
+
+  const tokenRe = /(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)|!\[([^\]]*)\]\(([^\s)]+)(?:\s+"[^"]*")?\)|(<img\b[^>]*>)|\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|(\uE100PPTOR_MATH_SOURCE_([A-Za-z0-9+/=]+)\uE101)/gi;
   let match;
 
   while ((match = tokenRe.exec(source))) {
     if (match.index > cursor) runs.push(...formatTextRuns(source.slice(cursor, match.index), defaultOptions));
     if (match[1]) {
-      runs.push(latexToDocxMath(match[1]));
+      const token = match[1];
+      const formula = token.startsWith('$$') ? token.slice(2, -2) : token.slice(1, -1);
+      const splitMath = defaultOptions.tableCellMath ? splitLongTextMath(formula) : null;
+      if (splitMath) {
+        for (const part of splitMath) {
+          if (part.type === 'math') runs.push(latexToDocxMath(part.latex));
+          else runs.push(...formatTextRuns(part.text, defaultOptions));
+        }
+      } else {
+        runs.push(latexToDocxMath(token));
+      }
     } else if (match[3]) {
       const src = match[3];
       if (/^https?:/i.test(src)) {
@@ -806,7 +843,7 @@ function parseInlineRuns(text, defaultOptions = {}) {
           runs.push(...formatTextRuns(`[图片数据无效：${match[2] || '未命名图片'}]`, defaultOptions));
         } else {
           const image = prepareImage(parsed);
-          runs.push(new ImageRun({ type: imageType(image.mime), data: image.data, transformation: clampImageSize(image.data, image.mime) }));
+          runs.push(new ImageRun({ type: imageType(image.mime), data: image.data, transformation: clampImageSize(image.data, image.mime, defaultOptions.imageMaxWidth, defaultOptions.imageMaxHeight) }));
         }
       } else {
         runs.push(...formatTextRuns(`[缺图占位：${match[2] || src}]`, defaultOptions));
@@ -825,13 +862,32 @@ function parseInlineRuns(text, defaultOptions = {}) {
           runs.push(...formatTextRuns('[图片数据无效]', defaultOptions));
         } else {
           const image = prepareImage(parsed);
-          runs.push(new ImageRun({ type: imageType(image.mime), data: image.data, transformation: clampImageSize(image.data, image.mime) }));
+          let transformation = clampImageSize(image.data, image.mime, defaultOptions.imageMaxWidth, defaultOptions.imageMaxHeight);
+          if (/class="[^"]*\bmath-fallback\b/.test(tag)) {
+            const width = Number(tag.match(/\bwidth="([\d.]+)"/)?.[1]);
+            const height = Number(tag.match(/\bheight="([\d.]+)"/)?.[1]);
+            if (width && height) {
+              const isWideMath = /class="[^"]*math-fallback-wide/.test(tag);
+              const maxWidth = isWideMath ? LANDSCAPE_IMAGE_WIDTH : (defaultOptions.imageMaxWidth || 602);
+              const scale = Math.min(1, maxWidth / width);
+              transformation = { width: width * scale, height: height * scale };
+            }
+          }
+          const run = new ImageRun({ type: imageType(image.mime), data: image.data, transformation });
+          if (/class="[^"]*\bmath-fallback\b/.test(tag)) {
+            mathImageRuns.add(run);
+            if (/class="[^"]*math-fallback-wide/.test(tag)) wideMathImageRuns.add(run);
+          }
+          runs.push(run);
         }
       } else {
         runs.push(...formatTextRuns('[缺图占位]', defaultOptions));
       }
     } else if (match[5]) {
       runs.push(...formatTextRuns(match[5], defaultOptions));
+    } else if (match[7]) {
+      const sourceMath = Buffer.from(match[8], 'base64').toString('utf8');
+      runs.push(rememberText(new TextRun({ text: sourceMath, font: 'Consolas', size: 18, color: '000000' }), sourceMath));
     } else {
       runs.push(...formatTextRuns(match[0], defaultOptions));
     }
@@ -841,10 +897,6 @@ function parseInlineRuns(text, defaultOptions = {}) {
   return runs.length ? runs : [textRun('', defaultOptions)];
 }
 
-/**
- * DOCX 只接受 PNG/JPEG/GIF/BMP。先把已经内嵌到 Markdown/HTML 的 WebP/SVG
- * 统一转换成 PNG，再走同步 Markdown AST，避免 ImageRun 静默丢图或接收伪格式。
- */
 async function prepareMarkdownImages(markdown, { signal, conversionCache = new Map() } = {}) {
   const source = String(markdown || '');
   const uris = [...source.matchAll(UNSUPPORTED_DATA_URI_RE)].map((match) => match[1]);
@@ -902,57 +954,92 @@ function formatTextRuns(value, defaultOptions = {}) {
   return runs;
 }
 
+function tableCell(text, { bold = false, rowSpan, columnSpan, compact = false, ultraCompact = false } = {}) {
+  const numeric = isNumericTableCell(text);
+  const cell = new TableCell({
+    borders: CELL_BORDERS,
+    margins: ultraCompact ? { top: 20, bottom: 20, left: 20, right: 20 } : numeric && compact ? { top: 40, bottom: 40, left: 40, right: 40 } : undefined,
+    children: [
+      new Paragraph({
+        children: parseInlineRuns(text, { ...(bold ? { bold: true } : {}), ...(ultraCompact ? { size: 16 } : numeric && compact ? { size: 16 } : {}), tableCellMath: true })
+      })
+    ],
+    rowSpan,
+    columnSpan
+  });
+  if (numeric) {
+
+    cell.root[0].root.push(new BuilderElement({ name: 'w:noWrap' }));
+  }
+  return cell;
+}
+
+function tableColumnWidths(columnCount, needsLandscape) {
+  const count = Math.max(1, Number(columnCount) || 1);
+  const total = needsLandscape ? 14838 : 9906;
+  if (count === 2) {
+    const first = Math.round(total * 0.24);
+    return [first, total - first];
+  }
+  const standard = Math.floor(total / count);
+  return Array.from({ length: count }, (_value, index) => index === count - 1
+    ? total - standard * (count - 1)
+    : standard);
+}
+
 function tableFromRows(rows) {
   const validRows = (rows || []).filter((r) => Array.isArray(r) && r.some((c) => String(c || '').trim().length > 0));
   if (!validRows.length) return null;
   const width = validRows.reduce((n, row) => Math.max(n, row.length), 1);
-  return new Table({
+  const compact = width > 8;
+  const ultraCompact = width >= 14;
+  const needsLandscape = tableNeedsLandscape(validRows);
+  const table = new Table({
     alignment: AlignmentType.CENTER,
     width: { size: 100, type: WidthType.PERCENTAGE },
+    columnWidths: tableColumnWidths(width, needsLandscape),
     rows: validRows.map((row, rowIndex) =>
       new TableRow({
-        // 大表允许跨页拆分（cantSplit 会顶出页），表头行跨页重复
-        cantSplit: validRows.length <= 8,
+
+        cantSplit: rowIndex === 0 || (validRows.length <= 8 && row.every(cell => String(cell || '').length < 600)),
         tableHeader: rowIndex === 0,
         children: Array.from({ length: width }, (_, col) =>
-          new TableCell({
-            borders: CELL_BORDERS,
-            children: [
-              new Paragraph({
-                children: parseInlineRuns(row[col] || '', rowIndex === 0 ? { bold: true } : {})
-              })
-            ]
-          })
+          tableCell(row[col] || '', { bold: rowIndex === 0, compact, ultraCompact })
         )
       })
     )
   });
+  return markWideTable(table, needsLandscape);
 }
 
-function decodeHtml(value) {
-  return String(value || '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'");
+const wideTables = new WeakSet();
+const tableCaptions = new WeakSet();
+function markWideTable(table, needsLandscape) {
+  if (needsLandscape) wideTables.add(table);
+  return table;
 }
 
 function htmlCellToMarkdown(value) {
   let text = String(value || '')
     .replace(/<img\b[^>]*\bsrc\s*=\s*(["'])(data:[^"']+)\1[^>]*>/gi, (_m, _q, src) => `![图](${src})`)
-    .replace(/<br\s*\/?>(?=.)/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '；')
+    .replace(/<\/(?:p|li|div|h[1-6]|tr)>/gi, '；')
     .replace(/<[^>]+>/g, '');
-  return sanitizeXmlText(decodeHtml(text).trim());
+  text = decodeHtmlEntities(text).replace(/；(\s*；)+/g, '；').replace(/^\s*[；;]\s*/, '').replace(/\s*[；;]\s*$/, '');
+  text = splitInlineListItems(text, '；');
+  return sanitizeXmlText(text.trim());
 }
 
 function tableFromHtml(html) {
   try {
     const rawRows = [];
+    const source = String(html || '');
+    const theadRanges = [...source.matchAll(/<thead\b[^>]*>[\s\S]*?<\/thead\s*>/gi)]
+      .map((match) => [match.index, match.index + match[0].length]);
+    const inferredHeaderRows = theadRanges.length ? 0 : inferHtmlTableHeaderRows(source);
     const rowRe = /<tr\b[^>]*>([\s\S]*?)<\/tr\s*>/gi;
     let rowMatch;
-    while ((rowMatch = rowRe.exec(String(html || '')))) {
+    while ((rowMatch = rowRe.exec(source))) {
       const cells = [];
       const cellRe = /<(td|th)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi;
       let cellMatch;
@@ -969,49 +1056,66 @@ function tableFromHtml(html) {
           header: cellMatch[1].toLowerCase() === 'th'
         });
       }
-      if (cells.length) rawRows.push(cells);
+      if (cells.length) {
+        const inThead = theadRanges.some(([start, end]) => rowMatch.index >= start && rowMatch.index < end);
+        rawRows.push({ cells, header: theadRanges.length ? inThead : rawRows.length < inferredHeaderRows });
+      }
     }
     if (!rawRows.length) return null;
 
-    // 校验与修剪 rowspan，防止孤立的 restart 造成 Word 损坏
-    return new Table({
+    const columnCount = Math.max(...rawRows.map(({ cells }) =>
+      cells.reduce((count, cell) => count + (cell.columnSpan || 1), 0)
+    ));
+    const compact = columnCount > 8;
+    const ultraCompact = columnCount >= 14;
+    const needsLandscape = tableNeedsLandscape(source);
+
+    const table = new Table({
       alignment: AlignmentType.CENTER,
       width: { size: 100, type: WidthType.PERCENTAGE },
-      rows: rawRows.map((row, rowIndex) => {
+      columnWidths: tableColumnWidths(columnCount, needsLandscape),
+      rows: rawRows.map(({ cells: row, header }, rowIndex) => {
         const remainingRows = rawRows.length - rowIndex;
         return new TableRow({
-          cantSplit: rawRows.length <= 8,
-          tableHeader: rowIndex === 0,
+          cantSplit: header || (rawRows.length <= 8 && row.every(cell => cell.text.length < 600)),
+          tableHeader: header,
           children: row.map((cell) => {
             const rawSpan = cell.rowSpan && cell.rowSpan > 1 ? Math.min(cell.rowSpan, remainingRows) : undefined;
             const safeRowSpan = rawSpan && rawSpan > 1 ? rawSpan : undefined;
-            return new TableCell({
-              borders: CELL_BORDERS,
-              children: [
-                new Paragraph({
-                  children: parseInlineRuns(cell.text, rowIndex === 0 || cell.header ? { bold: true } : {})
-                })
-              ],
+            return tableCell(cell.text, {
+              bold: header || cell.header,
               rowSpan: safeRowSpan,
-              columnSpan: cell.columnSpan
+              columnSpan: cell.columnSpan,
+              compact,
+              ultraCompact
             });
           })
         });
       })
     });
+    return markWideTable(table, needsLandscape);
   } catch (err) {
     console.warn('[docx] HTML 表格转换异常，已跳过：', err.message);
     return null;
   }
 }
 
-function splitRow(row) {
-  return row
-    .trim()
-    .replace(/^\|/, '')
-    .replace(/\|$/, '')
-    .split('|')
-    .map((cell) => cell.trim());
+function nextBlockIsTable(lines, startIndex) {
+  let index = startIndex;
+  while (index < lines.length && !String(lines[index] || '').trim()) index++;
+  const line = String(lines[index] || '').trim();
+  if (/^<table\b/i.test(line)) return true;
+  return isTableStart(line, lines[index + 1]);
+}
+
+function nextBlockIsTranslatedCaption(lines, index) {
+  while (index < lines.length && !String(lines[index] || '').trim()) index++;
+  if (String(lines[index] || '').trim() !== '> **[译]**') return false;
+  const caption = [];
+  for (index++; index < lines.length && lines[index].trim().startsWith('>'); index++) {
+    caption.push(lines[index].trim().replace(/^>\s?/, ''));
+  }
+  return isCaptionText(caption.join('\n'));
 }
 
 function markdownChildren(markdown) {
@@ -1040,11 +1144,11 @@ function markdownChildren(markdown) {
     }
 
     if (/^(```|~~~)/.test(t)) {
-      const marker = t.slice(0, 3);
-      const lang = t.slice(3).trim();
+      const marker = openingFence(t);
+      const lang = t.slice(marker.length).trim();
       const code = [];
       i++;
-      while (i < lines.length && !lines[i].trim().startsWith(marker)) code.push(lines[i++]);
+      while (i < lines.length && !closesFence(lines[i].trim(), marker)) code.push(lines[i++]);
       if (i < lines.length) i++;
       if (lang) {
         const langText = sanitizeXmlText(lang);
@@ -1071,8 +1175,7 @@ function markdownChildren(markdown) {
       continue;
     }
 
-    /* --- 独立块级公式 $$ ... $$ --- */
-    if (t.startsWith('$$')) {
+if (t.startsWith('$$')) {
       if (t.length > 4 && t.endsWith('$$')) {
         children.push(
           new Paragraph({
@@ -1107,14 +1210,14 @@ function markdownChildren(markdown) {
     if (heading) {
       const inner = heading[2];
       const level = heading[1].length;
-      if (/^(?:\d+[.\s]*)?(references|bibliography|literature cited|参考文献|引用文献)\b/i.test(inner.trim())) {
+      if (isReferencesHeading(inner)) {
         inRefsDocx.value = true;
-      } else if (/^(?:\d+[.\s]*)?(appendix|appendices|附录|补充材料|supplementary)\b/i.test(inner.trim())) {
+      } else if (endsReferences(t)) {
         inRefsDocx.value = false;
       }
       const strictCaption = /^\s*(?:图|表|表格|Figure|Fig\.|Table|Tab\.)\s*[\d一二三四五六七八九十IVXLCDMivxlcdm]+/i.test(inner.trim());
       if (isCaptionText(inner) && strictCaption) {
-        // 保留标题语义，不断 Word 导航窗格：用对应 HeadingLevel + 居中
+
         const map = [HeadingLevel.HEADING_1, HeadingLevel.HEADING_2, HeadingLevel.HEADING_3, HeadingLevel.HEADING_4, HeadingLevel.HEADING_5, HeadingLevel.HEADING_6];
         const capLevel = Math.min(6, Math.max(3, level));
         children.push(
@@ -1122,9 +1225,11 @@ function markdownChildren(markdown) {
             heading: map[capLevel - 1],
             children: parseInlineRuns(inner, { bold: true }),
             alignment: AlignmentType.CENTER,
+            keepNext: nextBlockIsTable(lines, i + 1) || nextBlockIsTranslatedCaption(lines, i + 1),
             spacing: { before: 120, after: 180 }
           })
         );
+        if (nextBlockIsTable(lines, i + 1)) tableCaptions.add(children[children.length - 1]);
       } else {
         const map = [HeadingLevel.HEADING_1, HeadingLevel.HEADING_2, HeadingLevel.HEADING_3, HeadingLevel.HEADING_4, HeadingLevel.HEADING_5, HeadingLevel.HEADING_6];
         children.push(new Paragraph({ heading: map[level - 1], children: parseInlineRuns(inner, { bold: true }) }));
@@ -1133,10 +1238,10 @@ function markdownChildren(markdown) {
       continue;
     }
 
-    if (/^\|/.test(t) && i + 1 < lines.length && /^\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1].trim())) {
-      const rows = [splitRow(lines[i])];
+    if (isTableStart(t, lines[i + 1])) {
+      const rows = [splitMarkdownTableRow(lines[i])];
       i += 2;
-      while (i < lines.length && /^\|/.test(lines[i].trim())) rows.push(splitRow(lines[i++]));
+      while (i < lines.length && isTableRow(lines[i])) rows.push(splitMarkdownTableRow(lines[i++]));
       const tbl = tableFromRows(rows);
       if (tbl) children.push(tbl);
       continue;
@@ -1147,7 +1252,7 @@ function markdownChildren(markdown) {
       while (i < lines.length && lines[i].trim().startsWith('>')) {
         quote.push(lines[i++].trim().replace(/^>\s?/, ''));
       }
-      // 引用内递归解析，保留嵌套列表/表格/公式结构，不再压成单段
+
       const innerChildren = markdownChildren(quote.join('\n'));
       for (const child of innerChildren) {
         if (child instanceof Paragraph) {
@@ -1183,14 +1288,14 @@ function markdownChildren(markdown) {
 
     const paragraph = [raw];
     i++;
-    while (i < lines.length && lines[i].trim() && !/^(#{1,6})\s|^(```|~~~)|^\||^>|^([-*+]|\d+\.)\s+|^\$\$/.test(lines[i].trim())) paragraph.push(lines[i++]);
+    while (i < lines.length && lines[i].trim() && !isTableStart(lines[i], lines[i + 1]) && !/^(#{1,6})\s|^(```|~~~)|^\||^>|^([-*+]|\d+\.)\s+|^\$\$/.test(lines[i].trim())) paragraph.push(lines[i++]);
     const rawPara = paragraph.join('\n');
-    if (/^(references|bibliography|literature cited|参考文献|引用文献)\s*$/i.test(rawPara.trim())) {
+    if (isReferencesHeading(rawPara)) {
       inRefsDocx.value = true;
-    } else if (/^(appendix|appendices|附录|补充材料|supplementary)/i.test(rawPara.trim())) {
+    } else if (endsReferences(paragraph[0])) {
       inRefsDocx.value = false;
     }
-    // 段落内若混入块级公式则拆段，保证公式独立成段不嵌套在正文段内
+
     if (/\$\$[\s\S]+?\$\$/.test(rawPara) && rawPara.replace(/\$\$[\s\S]+?\$\$/g, '').trim().length > 0) {
       const parts = rawPara.split(/(\$\$[\s\S]+?\$\$)/g).map((s) => s.trim()).filter(Boolean);
       for (const part of parts) {
@@ -1204,54 +1309,60 @@ function markdownChildren(markdown) {
       continue;
     }
     const isCaption = isCaptionText(rawPara);
-    const runs = parseInlineRuns(rawPara, isCaption ? { bold: true } : {});
+
+    const imageCountInPara = (rawPara.match(/!\[[^\]]*\]\([^)]*\)/g) || []).length +
+      (rawPara.match(/<img\b(?![^>]*class="math-fallback")/gi) || []).length;
+    const groupCols = figureGroupColumns(imageCountInPara, rawPara);
+    const groupOpts = imageCountInPara >= 2
+      ? { imageMaxWidth: Math.floor((560 - (groupCols - 1) * 8) / groupCols), imageMaxHeight: Math.floor(650 / Math.ceil(imageCountInPara / groupCols)) }
+      : {};
+    const runs = parseInlineRuns(rawPara, isCaption ? { bold: true, ...groupOpts } : groupOpts);
     const nonWhitespaceRuns = runs.filter((r) => {
       if (r instanceof ImageRun || r instanceof DocxMath) return true;
       const text = r.text || '';
       return text.trim().length > 0;
     });
-    const hasImage = runs.some((r) => r instanceof ImageRun);
-    const hasMath = runs.some((r) => r instanceof DocxMath);
+    const hasImage = runs.some((r) => r instanceof ImageRun && !mathImageRuns.has(r));
+    const isFormulaOnly = nonWhitespaceRuns.length > 0 && nonWhitespaceRuns.every(r => r instanceof DocxMath || mathImageRuns.has(r));
     const isImageOnly = hasImage && nonWhitespaceRuns.every((r) => r instanceof ImageRun);
     const isMixedImageText = hasImage && !isImageOnly;
-    const isMixedMathText = hasMath && nonWhitespaceRuns.some((r) => !(r instanceof DocxMath) && !(r instanceof ImageRun));
 
     if (isCaption) {
       children.push(
         new Paragraph({
           children: runs,
           alignment: AlignmentType.CENTER,
+          keepNext: nextBlockIsTable(lines, i) || nextBlockIsTranslatedCaption(lines, i),
+          keepLines: true,
           spacing: { before: 80, after: 180 }
         })
       );
+      if (nextBlockIsTable(lines, i)) tableCaptions.add(children[children.length - 1]);
+    } else if (isFormulaOnly) {
+      children.push(markWideMathParagraph(new Paragraph({ children: runs, alignment: AlignmentType.CENTER, keepLines: true, spacing: { before: 120, after: 120 } }), runs));
     } else if (isImageOnly) {
       children.push(
         new Paragraph({
           children: runs,
           alignment: AlignmentType.CENTER,
-          keepNext: true, // 保证图片与下方图名同页显示，绝不被分页拆开
+          keepNext: true,
+          keepLines: true,
           spacing: { before: 140, after: 60 }
         })
       );
-    } else if (isMixedImageText || isMixedMathText) {
-      // 图文/公式与正文混排：拆成独立段落，各自隔离
-      const imageRuns = runs.filter((r) => r instanceof ImageRun);
-      const mathRuns = runs.filter((r) => r instanceof DocxMath);
-      const textRuns = runs.filter((r) => !(r instanceof ImageRun) && !(r instanceof DocxMath));
+    } else if (isMixedImageText) {
+
+      const imageRuns = runs.filter((r) => r instanceof ImageRun && !mathImageRuns.has(r));
+      const textRuns = runs.filter((r) => !(r instanceof ImageRun) || mathImageRuns.has(r));
       if (imageRuns.length) {
-        children.push(new Paragraph({ children: imageRuns, alignment: AlignmentType.CENTER, keepNext: true, spacing: { before: 140, after: 60 } }));
+        children.push(new Paragraph({ children: imageRuns, alignment: AlignmentType.CENTER, keepNext: true, keepLines: true, spacing: { before: 140, after: 60 } }));
       }
-      if (mathRuns.length) {
-        for (const m of mathRuns) {
-          children.push(new Paragraph({ children: [m], alignment: AlignmentType.CENTER, spacing: { before: 120, after: 120 } }));
-        }
-      }
-      const textOnly = textRuns.filter((r) => String(r.text || '').trim().length > 0);
+      const textOnly = textRuns.filter((r) => mathImageRuns.has(r) || r instanceof DocxMath || String(r.text || '').trim().length > 0);
       if (textOnly.length) {
-        children.push(new Paragraph({ children: textOnly, indent: inRefsDocx.value ? { left: 360, hanging: 360 } : { firstLine: 440 }, spacing: { after: 120 } }));
+        children.push(markWideMathParagraph(new Paragraph({ children: textOnly, indent: inRefsDocx.value ? { left: 360, hanging: 360 } : { firstLine: 440 }, spacing: { after: 120 } }), textOnly));
       }
     } else if (inRefsDocx.value) {
-      // 参考文献：悬挂缩进，不用首行缩进 2em
+
       children.push(
         new Paragraph({
           children: runs,
@@ -1261,24 +1372,93 @@ function markdownChildren(markdown) {
       );
     } else {
       children.push(
-        new Paragraph({
+        markWideMathParagraph(new Paragraph({
           children: runs,
-          indent: { firstLine: 440 }, // 首行缩进 2 字符
+          indent: { firstLine: 440 },
           spacing: { after: 120 }
-        })
+        }), runs)
       );
     }
   }
-  return children;
+
+  const separated = [];
+  for (const child of children) {
+    if (child instanceof Table && separated[separated.length - 1] instanceof Table) separated.push(new Paragraph({}));
+    separated.push(child);
+  }
+  return separated;
+}
+
+function foldFormulaExplanationSymbols(markdown) {
+  const blocks = String(markdown || '').split(/\n\s*\n+/);
+  const result = [];
+  const symbolLatex = (block) => {
+    const trimmed = String(block || '').trim();
+    const match = trimmed.match(/^\$\$([\s\S]+)\$\$$/) || trimmed.match(/^\$([^$\n]+)\$$/);
+    if (!match) return null;
+    const latex = match[1].trim();
+    if (!latex || latex.length > 48 || /[=<>]|\\(?:frac|sum|int|begin|left|right)\b/.test(latex)) return null;
+    return latex;
+  };
+  const explanation = (block) => /^(?:和\s*)?(?:分别\s*)?(?:表示|为|是|指)|^其中\b/.test(String(block || '').trim());
+  const joinSymbols = (items) => {
+    const wrapped = items.map((item) => `$${item}$`);
+    if (wrapped.length < 2) return wrapped[0];
+    return `${wrapped.slice(0, -1).join('、')} 和 ${wrapped[wrapped.length - 1]}`;
+  };
+
+  for (let i = 0; i < blocks.length;) {
+    const symbols = [];
+    let j = i;
+    while (j < blocks.length && symbols.length < 4) {
+      const latex = symbolLatex(blocks[j]);
+      if (!latex) break;
+      symbols.push(latex);
+      j++;
+    }
+    if (symbols.length && j < blocks.length && explanation(blocks[j])) {
+      let prose = blocks[j].trim();
+      if (symbols.length > 1) prose = prose.replace(/^和\s*(?=分别)/, '');
+      result.push(`${joinSymbols(symbols)} ${prose}`.trim());
+      i = j + 1;
+      continue;
+    }
+    result.push(blocks[i]);
+    i++;
+  }
+  return result.join('\n\n');
 }
 
 async function markdownToDocx(markdown, options = {}) {
-  const cleanMarkdown = sanitizeXmlText(markdown);
-  const preparedMarkdown = await prepareMarkdownImages(cleanMarkdown, {
+  const cleanMarkdown = sanitizeXmlText(foldFormulaExplanationSymbols(markdown));
+  const withMath = await prepareComplexMath(cleanMarkdown, options.signal);
+  const preparedMarkdown = await prepareMarkdownImages(withMath, {
     signal: options.signal,
     conversionCache: options.imageConversionCache
   });
-  const children = markdownChildren(preparedMarkdown);
+  let children;
+  try { children = markdownChildren(preparedMarkdown); }
+  finally { inlineBufferCache.clear(); }
+  const sections = [];
+  let portrait = [];
+  const addSection = (items, orientation) => sections.push({
+    properties: { page: { size: { width: 11906, height: 16838, orientation }, margin: { top: 900, right: 1000, bottom: 900, left: 1000 } } },
+    children: items
+  });
+  for (const child of children) {
+    if (wideMathParagraphs.has(child)) {
+      if (portrait.length) addSection(portrait, PageOrientation.PORTRAIT);
+      addSection([child], PageOrientation.LANDSCAPE);
+      portrait = [];
+      continue;
+    }
+    if (!wideTables.has(child)) { portrait.push(child); continue; }
+    const caption = tableCaptions.has(portrait[portrait.length - 1]) ? portrait.pop() : null;
+    if (portrait.length) addSection(portrait, PageOrientation.PORTRAIT);
+    addSection(caption ? [caption, child] : [child], PageOrientation.LANDSCAPE);
+    portrait = [];
+  }
+  if (portrait.length || !sections.length) addSection(portrait, PageOrientation.PORTRAIT);
   const doc = new Document({
     creator: 'PPtor',
     title: sanitizeXmlText(String(options.title || '')),
@@ -1308,12 +1488,90 @@ async function markdownToDocx(markdown, options = {}) {
         }
       ]
     },
-    sections: [{
-      properties: { page: { margin: { top: 900, right: 1000, bottom: 900, left: 1000 } } },
-      children
-    }]
+    sections
   });
   return Packer.toBuffer(doc);
 }
 
-module.exports = { markdownChildren, markdownToDocx, latexToDocxMath };
+async function prepareComplexMath(markdown, signal) {
+  const supported = new Set([...Object.keys(SYMBOL_MAP), ...FUNCTION_NAMES, ...TEXT_COMMANDS,
+    'frac', 'sqrt', 'left', 'right', 'big', 'Big', 'bigg', 'Bigg', 'bigl', 'bigr', 'Bigl', 'Bigr', 'biggl', 'biggr', 'Biggl', 'Biggr',
+    'quad', 'qquad', 'tag', 'bar', 'hat', 'tilde', 'dot', 'ddot', 'vec', 'acute', 'grave', 'overline', 'underline']);
+  const formulas = [...markdown.matchAll(/(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<!\\)(?<!\$)\$(?!\$)[^$\n]+(?<!\\)\$(?!\$)/g)]
+    .filter(match => [...match[0].matchAll(/\\([A-Za-z]+)/g)].some(command => !supported.has(command[1])) ||
+      /\\(?:bar|hat|tilde|dot|ddot|vec|acute|grave|overline|underline)\s*\{[^}]{2,}/.test(match[0]));
+  if (!formulas.length) return markdown;
+  const { BrowserWindow } = require('electron');
+  const sourceFallback = (formula) => `\uE100PPTOR_MATH_SOURCE_${Buffer.from(formula, 'utf8').toString('base64')}\uE101`;
+  if (!BrowserWindow) {
+    let result = markdown;
+    for (const match of formulas.reverse()) result = result.slice(0, match.index) + sourceFallback(match[0]) + result.slice(match.index + match[0].length);
+    return result;
+  }
+  const win = new BrowserWindow({ show: false, width: 1200, height: 800,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, offscreen: true } });
+  const destroy = () => { if (!win.isDestroyed()) win.destroy(); };
+  try {
+    let result = markdown;
+    const cache = new Map();
+    for (const match of [...formulas].reverse()) {
+      const formula = match[0];
+      let image = cache.get(formula);
+      if (!image) {
+        try {
+          const display = formula.startsWith('$$');
+          const tex = formula.slice(display ? 2 : 1, display ? -2 : -1);
+          const math = renderMath(tex, display);
+          if (/class="math-source|katex-error/.test(math)) throw new Error('KaTeX could not render the source');
+          const html = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; font-src data:"><style>${getKatexCss()}html,body{width:max-content;min-width:0;margin:0;background:white;}#formula{display:inline-block;width:max-content;max-width:none;padding:6px;font-size:24px;}.katex-display{width:max-content;margin:0;}#formula .katex-display > .katex{width:max-content;}#formula .katex-display > .katex > .katex-html > .katex-tag{position:static;left:auto;right:auto;display:inline-block;margin-left:1em;}</style><div id="formula">${math}</div>`;
+          await withConversionTimeout(() => win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`), 5000, '公式加载', signal, destroy);
+          await withConversionTimeout(() => win.webContents.executeJavaScript('document.fonts.ready.then(() => true)'), 5000, '公式字体', signal, destroy);
+          const rect = await win.webContents.executeJavaScript('(() => { const e=document.getElementById("formula");const r=e.getBoundingClientRect();return {x:0,y:0,width:Math.ceil(Math.max(r.width,e.scrollWidth)),height:Math.ceil(Math.max(r.height,e.scrollHeight)),fontSize:parseFloat(getComputedStyle(e).fontSize)||24}; })()');
+          const maxCaptureWidth = 10000;
+          const maxCaptureHeight = 8000;
+          if (!rect.width || !rect.height || rect.width > maxCaptureWidth || rect.height > maxCaptureHeight) {
+            throw new Error('formula exceeds controlled capture bounds');
+          }
+          await withConversionTimeout(() => new Promise(resolve => {
+            win.setContentSize(Math.max(64, rect.width + 12), Math.max(64, rect.height + 12));
+            win.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))').then(resolve);
+          }), 3000, '公式窗口调整', signal, destroy);
+          const width = rect.width * 0.61;
+          const height = rect.height * 0.61;
+          const maxWordWidth = display ? LANDSCAPE_IMAGE_WIDTH : 602;
+          const maxWordHeight = 650;
+          const placementScale = Math.min(1, maxWordWidth / width, maxWordHeight / height);
+          const effectiveFontPt = rect.fontSize * 0.75 * placementScale;
+          if (effectiveFontPt < 8) throw new Error(`formula ${Math.round(rect.width)}x${Math.round(rect.height)}px would be ${effectiveFontPt.toFixed(1)} pt`);
+          const png = await withConversionTimeout(async () => {
+            for (let attempt = 0; ; attempt++) {
+              if (conversionCancelled(signal)) throw new CancelledError();
+              if (win.isDestroyed()) throw new Error('公式窗口已释放');
+              try {
+                return await win.webContents.capturePage({ x: 0, y: 0, width: rect.width, height: rect.height });
+              } catch (error) {
+                // 窗口调整后只重试临时合成器错误。
+                if (attempt >= 2 || !/UnknownVizError/.test(error?.message || '') || win.isDestroyed()) throw error;
+                win.webContents.invalidate();
+                await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)));
+              }
+            }
+          }, 10000, '公式成像', signal, destroy);
+          const wideClass = display && width > 602 ? ' math-fallback-wide' : '';
+          image = `<img class="math-fallback${wideClass}" src="data:image/png;base64,${png.toPNG().toString('base64')}" width="${width}" height="${height}">`;
+        } catch (error) {
+          if (conversionCancelled(signal)) throw error;
+
+          console.warn('[docx] 复杂公式已保留为 TeX 源文：', error?.message || error);
+          image = sourceFallback(formula);
+        }
+        cache.set(formula, image);
+      }
+      result = result.slice(0, match.index) + image + result.slice(match.index + formula.length);
+    }
+    return result;
+  } finally { destroy(); }
+}
+
+module.exports = { markdownChildren, markdownToDocx, latexToDocxMath, foldFormulaExplanationSymbols,
+  renderSvgImage: (uri, signal) => convertWithBrowserWindow(uri, 'image/svg+xml', signal) };

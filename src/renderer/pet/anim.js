@@ -1,8 +1,5 @@
 'use strict';
 
-/* 动画引擎：状态写入 #sprite 的 data-anim，全部表现由 style.css 驱动 */
-
-/** 阶段 → 宠物动画。任务阶段统一从这里驱动，交互动画不能覆盖它。 */
 const STAGE_ANIM = {
   parse: 'parsing',
   lang: 'parsing',
@@ -15,7 +12,6 @@ const STAGE_ANIM = {
   'paper-error': 'failed'
 };
 
-/** 任务态动画名集合：这些状态的来源默认视为 task（工作反馈） */
 const TASK_ANIMS = new Set([
   'parsing',
   'translating',
@@ -26,12 +22,8 @@ const TASK_ANIMS = new Set([
   'jumping'
 ]);
 
-/**
- * 极简幽灵（SVG）动画：无精灵帧、无帧循环；一次性动画（跳跃/完成）600ms 后自动回待机。
- */
 function setAnim(name, opts = {}) {
-  // 任务状态是唯一可信的反馈源。配置表单、延迟回调或普通点击都不能
-  // 在翻译进行中把它改成 idle/waving，从而避免“卡在导出”时界面失真。
+
   if (state.busy && state.animSource === 'task' && opts.source !== 'task') return false;
   if (state.anim === name && !opts.restart) return true;
 
@@ -52,7 +44,7 @@ function setAnim(name, opts = {}) {
 }
 
 function onVisibilityChange() {
-  // CSS 动画由 .window-hidden 类暂停（见 style.css），无需手动帧循环
+
   document.documentElement.classList.toggle('window-hidden', document.visibilityState === 'hidden');
 }
 

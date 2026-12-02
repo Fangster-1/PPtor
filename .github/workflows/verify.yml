@@ -1,0 +1,31 @@
+name: Verify
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PPTOR_TEST_OUTPUT_ROOT: ${{ github.workspace }}/test-out/ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run setup:runtime
+      - run: npm test
+      - run: npm run pdf:check
+      - run: npm run layout:check
+      - run: npm run formula:check
+      - run: npm run figure:layout
+      - run: npm run figure:boundary -- --input=test-out/ci/figure-mixed-layout/组图混排-bilingual.html
+      - run: npm run multimodal:check
+      - run: npm run multimodal:flow
+      - run: npm run smoke
+      - run: npm audit --audit-level=high

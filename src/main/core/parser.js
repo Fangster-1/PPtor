@@ -1,30 +1,22 @@
 'use strict';
 
-/**
- * PDF 转 Markdown 解析层（MinerU 云端 API / 本地命令行）
- *
- * 统一输出格式：
- *   { markdown: string, images: [{ name, data }], meta: {...} }
- */
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn, spawnSync } = require('node:child_process');
 
-const { unzip, findBySuffix } = require('./zip');
+const { unzipAsync, findBySuffix } = require('./zip');
 const { CancelledError } = require('./errors');
 const { addCancelHandler, sleep } = require('./async');
 
 const MINERU_HOST = 'https://mineru.net';
-const POLL_INTERVAL_MS = 5000;
 const POLL_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_RESULT_ZIP_BYTES = 512 * 1024 * 1024;
 const MAX_RESULT_UNZIPPED_BYTES = 768 * 1024 * 1024;
 const MAX_RESULT_ENTRY_BYTES = 128 * 1024 * 1024;
+const RESULT_DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1000;
 const NETWORK_RETRY_DELAYS_MS = [800, 1800, 3500];
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|bmp|gif)$/i;
 
-/** 只接受 ZIP 内的相对资源名，避免解析结果写盘时出现路径穿越。 */
 function safeArchiveEntryName(value) {
   const raw = String(value || '').replace(/\\/g, '/');
   if (!raw || raw.startsWith('/') || /^[A-Za-z]:\//.test(raw)) return '';
@@ -71,10 +63,6 @@ function isTransientNetworkError(err) {
   return /fetch failed|network|socket|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|ENOTFOUND|超时/i.test(detail);
 }
 
-/**
- * MinerU 的轮询请求会跨越数分钟，企业代理、Wi-Fi 切换等偶发断连不应立刻终止任务。
- * 仅用于幂等的「查询状态」接口，不能包在创建任务或上传文件外层，避免重复创建/上传。
- */
 async function retryMinerUPoll(request, onProgress, signal) {
   let attempt = 0;
   for (;;) {
@@ -93,10 +81,6 @@ async function retryMinerUPoll(request, onProgress, signal) {
     }
   }
 }
-
-/* ================================================================== *
- * 通用 HTTP 小工具
- * ================================================================== */
 
 async function httpJson(url, options = {}, timeoutMs = 60000, signal) {
   const ctrl = new AbortController();
@@ -135,234 +119,70 @@ async function httpJson(url, options = {}, timeoutMs = 60000, signal) {
   }
 }
 
-/* ================================================================== *
- * 通道一：本地 CLI
- * ================================================================== */
-
-/**
- * 解码子进程输出。
- *
- * Windows 中文环境下 CLI（尤其 Python 写的）输出的是 GBK 字节，
- * 直接按 utf8 解会得到 '' 这类乱码。这里先按严格 utf8 试，
- * 失败再退回 GBK —— 两种都能正确处理，不必依赖系统区域设置。
- */
-function decodeOutput(buf) {
-  if (!buf || !buf.length) return '';
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
-  } catch {
-    try {
-      return new TextDecoder('gbk').decode(buf);
-    } catch {
-      return Buffer.from(buf).toString('utf8');
-    }
-  }
-}
-
-/** 探测本机是否存在可用的 MinerU 命令行 */
-function detectLocalMinerU() {
-  const probes = [
-    { cmd: 'mineru', args: ['--version'] },
-    { cmd: 'magic-pdf', args: ['--version'] }
-  ];
-
-  for (const probe of probes) {
-    try {
-      // 不传 encoding，拿原始 Buffer 自己解码（见 decodeOutput）
-      const r = spawnSync(probe.cmd, probe.args, {
-        timeout: 20000,
-        shell: true, // Windows 下才能解析 .cmd / .bat
-        windowsHide: true
-      });
-      if (r.error) continue;
-
-      // 只有退出码为 0 才算真的探测到。
-      // 命令不存在时 cmd 会返回 1，并把「'mineru' 不是内部或外部命令」
-      // 写到 stderr —— 旧实现把这句话当成了版本号，于是误报「已检测到」。
-      if (r.status !== 0) continue;
-
-      const out = `${decodeOutput(r.stdout)}${decodeOutput(r.stderr)}`.trim();
-      return { found: true, cmd: probe.cmd, version: out.split(/\r?\n/)[0] || '版本未知' };
-    } catch {
-      /* 换下一个候选 */
-    }
-  }
-  return { found: false, cmd: null, version: null };
-}
-
-/** 异步版本：启动时探测不能用 spawnSync 卡住主进程。 */
-async function detectLocalMinerUAsync() {
-  const probes = [
-    { cmd: 'mineru', args: ['--version'] },
-    { cmd: 'magic-pdf', args: ['--version'] }
-  ];
-  for (const probe of probes) {
-    const result = await new Promise((resolve) => {
-      let settled = false;
-      const child = spawn(probe.cmd, probe.args, { shell: true, windowsHide: true });
-      const stdout = [];
-      const stderr = [];
-      const timer = setTimeout(() => {
-        try {
-          child.kill();
-        } catch {
-          /* 已退出 */
-        }
-        finish({ found: false });
-      }, 20000);
-      const finish = (value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(value);
-      };
-      child.stdout?.on('data', (chunk) => stdout.push(chunk));
-      child.stderr?.on('data', (chunk) => stderr.push(chunk));
-      child.on('error', () => finish({ found: false }));
-      child.on('close', (status) => {
-        if (status !== 0) return finish({ found: false });
-        const out = `${decodeOutput(Buffer.concat(stdout))}${decodeOutput(Buffer.concat(stderr))}`.trim();
-        finish({ found: true, cmd: probe.cmd, version: out.split(/\r?\n/)[0] || '版本未知' });
-      });
-    });
-    if (result.found) return result;
-  }
-  return { found: false, cmd: null, version: null };
-}
-
-async function parseLocal(pdfPath, outDir, opts, onProgress, signal) {
-  const cli = detectLocalMinerU();
-  if (!cli.found) {
-    throw new Error('本机未找到 mineru / magic-pdf 命令。请改用云端通道，或先安装 MinerU。');
-  }
-
-  // Windows 下 .cmd 包装器需要 shell:true 才能运行。绝不将用户可控的文件名
-  // 拼进命令行：先复制进本次唯一工作目录，给 shell 的只有固定安全路径。
-  const cliInputDir = path.join(path.dirname(outDir), 'cli-input');
-  const safePdfPath = path.join(cliInputDir, 'source.pdf');
-  await fs.promises.mkdir(cliInputDir, { recursive: true });
-  await fs.promises.copyFile(pdfPath, safePdfPath);
-
-  const args = ['-p', safePdfPath, '-o', outDir];
-  if (cli.cmd === 'mineru') {
-    // 新版 mineru 支持 -b 指定解析后端
-    const backend = ['pipeline', 'vlm', 'hybrid'].includes(opts.modelVersion) ? opts.modelVersion : 'pipeline';
-    args.push('-b', backend);
-  } else {
-    // 旧版 magic-pdf 用 -m 指定解析方式
-    args.push('-m', opts.isOcr ? 'ocr' : 'auto');
-  }
-
-  const startedAt = Date.now();
-  onProgress({ stage: 'parse', message: `调用本地 ${cli.cmd}（${cli.version}）解析…` });
-
-  return new Promise((resolve, reject) => {
-    const child = spawn(cli.cmd, args, { shell: true, windowsHide: true });
-    let stderrBuf = '';
-    const heartbeat = setInterval(() => {
-      onProgress({ stage: 'parse', message: `本地 MinerU 正在解析（已用 ${elapsedText(startedAt)}，可取消）` });
-    }, 4000);
-    heartbeat.unref?.();
-    const finish = () => clearInterval(heartbeat);
-
-    const onCancel = () => {
-      try {
-        child.kill();
-      } catch {
-        /* 进程可能已结束 */
-      }
-    };
-    const removeCancel = addCancelHandler(signal, onCancel);
-
-    const pipeLine = (chunk) => {
-      const text = chunk.toString().trim();
-      if (!text) return;
-      const last = text.split(/\r?\n/).filter(Boolean).pop();
-      onProgress({ stage: 'parse', message: `MinerU：${(last || '').slice(0, 120)}` });
-    };
-
-    child.stdout.on('data', pipeLine);
-    child.stderr.on('data', (chunk) => {
-      const text = chunk.toString();
-      stderrBuf += text;
-      pipeLine(chunk);
-    });
-
-    child.on('error', (err) => {
-      finish();
-      reject(err);
-    });
-    child.on('close', async (code) => {
-      finish();
-      removeCancel();
-      if (signal?.cancelled) return reject(new CancelledError());
-      if (code !== 0) {
-        return reject(new Error(`本地 MinerU 退出码 ${code}\n${stderrBuf.slice(-800)}`));
-      }
-      try {
-        resolve(await collectLocalResult(outDir));
-      } catch (err) {
-        reject(err);
-      }
-    });
-  });
-}
-
-/** 从本地输出目录里找出主 Markdown 与图片（异步：图片可能多且大） */
-async function collectLocalResult(outDir) {
-  const mdFiles = [];
-  const imageFiles = [];
-
-  const walk = async (dir) => {
-    let items = [];
-    try {
-      items = await fs.promises.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const item of items) {
-      const full = path.join(dir, item.name);
-      if (item.isDirectory()) {
-        await walk(full);
-      } else if (item.name.toLowerCase().endsWith('.md')) {
-        mdFiles.push({ full, size: (await fs.promises.stat(full)).size });
-      } else if (IMAGE_EXT.test(item.name)) {
-        imageFiles.push(full);
-      }
+function attachImageLayout(images, entries) {
+  const positions = new Map();
+  const nativeRefs = new Set();
+  const add = (item, page, native = false) => {
+    const name = item.img_path || item.content?.image_source?.path;
+    const bbox = item.bbox;
+    if (!name || !Array.isArray(bbox) || bbox.length !== 4 || !bbox.every(Number.isFinite) || bbox[2] <= bbox[0] || bbox[3] <= bbox[1]) return;
+    const pageIndex = item.page_idx ?? page;
+    if (!Number.isInteger(pageIndex) || pageIndex < 0) return;
+    const layout = { page: pageIndex, bbox };
+    const key = String(name).replace(/\\/g, '/');
+    const refs = [key, path.posix.basename(key)];
+    if (!native && refs.some(ref => nativeRefs.has(ref))) return;
+    for (const ref of refs) {
+      if (native) nativeRefs.add(ref);
+      const old = positions.get(ref);
+      if (!positions.has(ref)) positions.set(ref, layout);
+      else if (JSON.stringify(old) !== JSON.stringify(layout)) positions.set(ref, null);
     }
   };
-  await walk(outDir);
-
-  if (!mdFiles.length) throw new Error('本地 MinerU 未产出 Markdown，请检查其运行日志');
-  mdFiles.sort((a, b) => b.size - a.size); // 主文档通常最大
-
-  const mainMarkdown = mdFiles[0].full;
-  const markdown = await fs.promises.readFile(mainMarkdown, 'utf8');
-  const images = [];
-  for (const full of imageFiles) {
-    const canonicalName = safeArchiveEntryName(path.relative(outDir, full));
-    if (!canonicalName) continue;
-    const relativeToMarkdown = path.relative(path.dirname(mainMarkdown), full).replace(/\\/g, '/');
-    images.push({
-      name: canonicalName,
-      refs: [...new Set([canonicalName, relativeToMarkdown])].filter(Boolean),
-      data: await fs.promises.readFile(full)
-    });
+  for (const entry of entries.filter(entry => !/_content_list(?:_v2)?\.json$/i.test(entry.name))) {
+    try {
+      const info = JSON.parse(entry.data.toString('utf8')).pdf_info;
+      if (!Array.isArray(info)) continue;
+      const visit = (nodes, page) => {
+        for (const node of nodes || []) {
+          for (const line of node.lines || []) for (const span of line.spans || []) {
+            if (span.image_path) add({ img_path: span.image_path, bbox: span.bbox || node.bbox }, page, true);
+          }
+          visit(node.blocks, page);
+        }
+      };
+      info.forEach((page, index) => {
+        const pageIndex = Number.isInteger(page.page_idx) ? page.page_idx : index;
+        visit(page.preproc_blocks, pageIndex);
+        visit(page.para_blocks, pageIndex);
+      });
+    } catch {}
   }
-  return { markdown, images, meta: { source: 'local', mdPath: mainMarkdown } };
+  const candidates = entries.filter(entry => /_content_list(?:_v2)?\.json$/i.test(entry.name));
+  for (const entry of candidates) {
+    try {
+      const pages = JSON.parse(entry.data.toString('utf8'));
+      if (!Array.isArray(pages)) continue;
+      pages.forEach((item, page) => Array.isArray(item) ? item.forEach(block => add(block, page)) : add(item, undefined));
+    } catch {                       }
+  }
+  for (const image of images) {
+    const refs = [image.name, ...(image.refs || [])].map(ref => String(ref).replace(/\\/g, '/'));
+    const layout = refs.map(ref => positions.has(ref) ? positions.get(ref) : positions.get(path.posix.basename(ref))).find(Boolean);
+    if (layout) image.layout = layout;
+    else if (refs.some(ref => nativeRefs.has(ref) || nativeRefs.has(path.posix.basename(ref)))) delete image.layout;
+  }
+  return images;
 }
-
-/* ================================================================== *
- * 云端 API（Token）
- * ================================================================== */
 
 async function parseCloud(pdfPath, workDir, opts, onProgress, signal) {
   const token = (opts.mineruToken || '').trim();
-  if (!token) throw new Error('未配置 MinerU Token，请右键宠物 →「配置 MinerU 解析」填写（mineru.net 免费申请）');
+  if (!token) throw new Error(opts.credentialDecryptFailed
+    ? 'MinerU Token 无法在本机解密（配置可能来自其他电脑），请右键宠物 →「配置 MinerU 解析」重新填写'
+    : '未配置 MinerU Token，请右键宠物 →「配置 MinerU 解析」填写（mineru.net 免费申请）');
 
   const rawFileName = path.basename(pdfPath);
-  // 向云端申请上传链接时净化文件名：剔除非 ASCII 特殊字符（如弯引号、控制字符）、限制长度，
-  // 彻底避免 OSS 预签名 URL 编码或云端 Python 处理路径时的崩溃。实际产物仍使用正文提取的中文标题。
+
   const safeUploadName =
     rawFileName.replace(/[^\w\u4e00-\u9fa5.-]/g, '_').slice(0, 80) || 'paper.pdf';
 
@@ -394,7 +214,7 @@ async function parseCloud(pdfPath, workDir, opts, onProgress, signal) {
   for (;;) {
     if (signal?.cancelled) throw new CancelledError();
     if (Date.now() > deadline) throw new Error('MinerU 解析超时（超过 30 分钟）');
-    // 前几次采用较短轮询间隔（2.5s），快速获取结果；之后放缓到 4s
+
     const pollInterval = pollCount < 4 ? 2500 : 4000;
     pollCount++;
     await sleep(pollInterval, signal);
@@ -432,11 +252,6 @@ async function parseCloud(pdfPath, workDir, opts, onProgress, signal) {
   }
 }
 
-/**
- * PUT 上传本地 PDF
- * 常见学术论文（<= 64MB）采用整块 Buffer 上传，彻底杜绝 Stream 竞争与锁死问题。
- * 大文件使用 PassThrough 安全流管道，绝不在可读流上直接消费数据。
- */
 async function uploadFile(uploadUrl, pdfPath, onProgress, signal) {
   const { size } = await fs.promises.stat(pdfPath);
   onProgress({ stage: 'parse', message: `上传 PDF（${(size / 1048576).toFixed(1)} MB）…` });
@@ -445,30 +260,28 @@ async function uploadFile(uploadUrl, pdfPath, onProgress, signal) {
 
   for (let attempt = 0;; attempt += 1) {
     const ctrl = new AbortController();
-    const removeCancel = addCancelHandler(signal, () => ctrl.abort());
+    let fileStream;
+    const networkSignal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(120000)]);
+    const removeCancel = addCancelHandler(signal, () => { ctrl.abort(); fileStream?.destroy(); });
     try {
       let body;
       if (isBufferUpload) {
-        body = await fs.promises.readFile(pdfPath);
+        body = await fs.promises.readFile(pdfPath, { signal: networkSignal });
       } else {
-        const { PassThrough } = require('node:stream');
-        const pass = new PassThrough();
-        const fileStream = fs.createReadStream(pdfPath);
+        fileStream = fs.createReadStream(pdfPath);
         let uploaded = 0;
         let lastReport = 0;
-        pass.on('data', (chunk) => {
-          uploaded += chunk.length;
-          const now = Date.now();
-          if (now - lastReport < 400 && uploaded < size) return;
-          lastReport = now;
-          const pct = Math.min(100, Math.round((uploaded / size) * 100));
-          onProgress({
-            stage: 'parse',
-            message: `上传 PDF ${pct}%（${(uploaded / 1048576).toFixed(1)} / ${(size / 1048576).toFixed(1)} MB）`
-          });
-        });
-        fileStream.pipe(pass);
-        body = pass;
+        body = (async function* () {
+          for await (const chunk of fileStream) {
+            uploaded += chunk.length;
+            const now = Date.now();
+            if (now - lastReport >= 400 || uploaded === size) {
+              lastReport = now;
+              onProgress({ stage: 'parse', message: `上传 PDF ${Math.round(uploaded / size * 100)}%（${(uploaded / 1048576).toFixed(1)} / ${(size / 1048576).toFixed(1)} MB）` });
+            }
+            yield chunk;
+          }
+        })();
       }
 
       const res = await fetch(uploadUrl, {
@@ -476,12 +289,13 @@ async function uploadFile(uploadUrl, pdfPath, onProgress, signal) {
         body,
         headers: { 'Content-Length': String(size) },
         duplex: 'half',
-        signal: ctrl.signal
+        signal: networkSignal
       });
       if (!res.ok) throw new Error(`上传失败：HTTP ${res.status}`);
       return;
     } catch (err) {
       if (signal?.cancelled) throw new CancelledError();
+      if (err.name === 'TimeoutError' || networkSignal.reason?.name === 'TimeoutError') throw new Error('上传 PDF 超时（超过 120 秒）');
       if (!isTransientNetworkError(err) || attempt >= NETWORK_RETRY_DELAYS_MS.length) {
         if (isTransientNetworkError(err)) {
           throw new Error(`上传 PDF 失败，请检查网络或代理后重试：${networkDetail(err)}`, { cause: err });
@@ -495,19 +309,18 @@ async function uploadFile(uploadUrl, pdfPath, onProgress, signal) {
       });
       await sleep(delay, signal);
     } finally {
+      fileStream?.destroy();
       removeCancel();
     }
   }
 }
 
-/** 下载结果 ZIP 并抽出 Markdown / 图片 */
 async function downloadZip(zipUrl, workDir, signal) {
   const ctrl = new AbortController();
   const removeCancel = addCancelHandler(signal, () => ctrl.abort());
   try {
-    // 取消监听必须覆盖整个响应体读取阶段；只包住 fetch 会在收到响应头后
-    // 提前移除监听，导致无数据流卡住时 job:cancel 无法中止请求。
-    const res = await fetch(zipUrl, { signal: ctrl.signal });
+
+    const res = await fetch(zipUrl, { signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(RESULT_DOWNLOAD_TIMEOUT_MS)]) });
     if (!res.ok) throw new Error(`下载结果包失败：HTTP ${res.status}`);
 
     const declared = Number(res.headers.get('content-length') || 0);
@@ -523,16 +336,16 @@ async function downloadZip(zipUrl, workDir, signal) {
         try {
           await res.body?.cancel();
         } catch {
-          /* 忽略取消流失败 */
+
         }
         throw new Error(`解析结果包过大（超过 ${MAX_RESULT_ZIP_BYTES / 1048576} MB），已停止下载`);
       }
       chunks.push(chunk);
     }
-    const entries = unzip(Buffer.concat(chunks, total), {
+    const entries = await unzipAsync(Buffer.concat(chunks, total), {
       maxTotalBytes: MAX_RESULT_UNZIPPED_BYTES,
       maxEntryBytes: MAX_RESULT_ENTRY_BYTES
-    });
+    }, signal);
 
     const mdEntry =
       findBySuffix(entries, 'full.md') ||
@@ -549,23 +362,22 @@ async function downloadZip(zipUrl, workDir, signal) {
       .map((e) => ({ entry: e, name: safeArchiveEntryName(e.name) }))
       .filter((item) => item.name)
       .map(({ entry, name }) => ({ name, refs: assetRefs(markdownName, name), data: entry.data }));
+    attachImageLayout(images, entries);
 
     return {
       markdown: mdEntry.data.toString('utf8'),
       images,
+      layoutEntries: entries.filter(entry => /\.json$/i.test(entry.name)),
       meta: { source: 'cloud', entries: entries.length }
     };
   } catch (err) {
     if (signal?.cancelled) throw new CancelledError();
+    if (err.name === 'TimeoutError') throw new Error('下载解析结果超时（超过 5 分钟）');
     throw err;
   } finally {
     removeCancel();
   }
 }
-
-/* ================================================================== *
- * 统一入口
- * ================================================================== */
 
 async function validatePdfInput(pdfPath) {
   let handle;
@@ -584,35 +396,324 @@ async function validatePdfInput(pdfPath) {
   }
 }
 
-/**
- * @param {object} p
- * @param {string} p.pdfPath
- * @param {string} p.workDir   临时工作目录
- * @param {object} p.parserConfig  config.parser
- * @param {(e:{stage:string,message:string})=>void} p.onProgress
- * @param {{cancelled:boolean}} [p.signal]
- */
+function meaningfulTextCharacterCount(value) {
+  const text = String(value || '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1 ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<img\b[^>]*\balt\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>/gi, '$1$2 ')
+    .replace(/<[^>]*>/g, ' ');
+  return (text.match(/[\p{L}\p{N}]/gu) || []).length;
+}
+
+function summarizeLayoutCoverage(entries) {
+  let selectedPages = [];
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const data = Buffer.isBuffer(entry?.data) ? entry.data
+      : entry?.data instanceof Uint8Array ? Buffer.from(entry.data)
+        : typeof entry?.data === 'string' ? Buffer.from(entry.data, 'utf8') : null;
+    if (!data?.length) continue;
+    try {
+      const parsed = JSON.parse(data.toString('utf8'));
+      if (Array.isArray(parsed?.pdf_info) && parsed.pdf_info.length > selectedPages.length) selectedPages = parsed.pdf_info;
+    } catch {                                        }
+  }
+
+  const pages = selectedPages.map((pageObject, arrayIndex) => {
+    const values = { body: new Set(), table: new Set(), caption: new Set() };
+    let visual = false;
+    const visit = node => {
+      if (!node || typeof node !== 'object') return;
+      const type = String(node.type || '').toLowerCase();
+      if (['image', 'chart', 'figure', 'table', 'table_body'].includes(type)) visual = true;
+      let role = null;
+      if (/(?:image|chart|figure|table)_caption|chart_footnote/.test(type)) role = 'caption';
+      else if (/table/.test(type)) role = 'table';
+      else if (!type || /^(?:text|title|paragraph|list|list_item|abstract|body|section|reference)$/.test(type)) role = 'body';
+      for (const line of Array.isArray(node.lines) ? node.lines : []) {
+        for (const span of Array.isArray(line?.spans) ? line.spans : []) {
+          if (typeof span?.content === 'string' && span.content.trim() && role) values[role].add(span.content.trim());
+        }
+      }
+      for (const block of Array.isArray(node.blocks) ? node.blocks : []) visit(block);
+    };
+    for (const source of ['preproc_blocks', 'para_blocks']) {
+      for (const block of Array.isArray(pageObject?.[source]) ? pageObject[source] : []) visit(block);
+    }
+    const count = set => meaningfulTextCharacterCount([...set].join(' '));
+    return {
+      pageIndex: Number.isInteger(pageObject?.page_idx) ? pageObject.page_idx : arrayIndex,
+      bodyCharacters: count(values.body),
+      tableCharacters: count(values.table),
+      captionCharacters: count(values.caption),
+      visual
+    };
+  });
+  return {
+    pageCount: pages.length,
+    bodyCharacters: pages.reduce((sum, page) => sum + page.bodyCharacters, 0),
+    tableCharacters: pages.reduce((sum, page) => sum + page.tableCharacters, 0),
+    captionCharacters: pages.reduce((sum, page) => sum + page.captionCharacters, 0),
+    textPages: pages.filter(page => page.bodyCharacters + page.tableCharacters >= 80).length,
+    visualPages: pages.filter(page => page.visual).length
+  };
+}
+
+function assessParseCoverage(markdown, pdfInfo, layoutCoverage = {}) {
+  const extractedCharacters = meaningfulTextCharacterCount(markdown);
+  const pages = Array.isArray(pdfInfo?.pages) ? pdfInfo.pages : [];
+  const pageCount = Number.isInteger(pdfInfo?.pageCount) ? pdfInfo.pageCount
+    : Number.isInteger(layoutCoverage?.pageCount) ? layoutCoverage.pageCount
+      : pages.length;
+  const nativeCharacters = Number.isFinite(pdfInfo?.nativeCharacters)
+    ? pdfInfo.nativeCharacters
+    : meaningfulTextCharacterCount(pages.map(page => page?.nativeText || '').join('\n'));
+  const nativeTextPages = Number.isInteger(pdfInfo?.nativeTextPages)
+    ? pdfInfo.nativeTextPages
+    : pages.filter(page => meaningfulTextCharacterCount(page?.nativeText || '') >= 80).length;
+  const layoutBodyCharacters = Number.isFinite(layoutCoverage?.bodyCharacters)
+    ? layoutCoverage.bodyCharacters : Number(pdfInfo?.layoutBodyCharacters || 0);
+  const layoutTableCharacters = Number.isFinite(layoutCoverage?.tableCharacters)
+    ? layoutCoverage.tableCharacters : Number(pdfInfo?.layoutTableCharacters || 0);
+  const layoutCaptionCharacters = Number.isFinite(layoutCoverage?.captionCharacters)
+    ? layoutCoverage.captionCharacters : Number(pdfInfo?.layoutCaptionCharacters || 0);
+  const layoutTextPages = Number.isInteger(layoutCoverage?.textPages)
+    ? layoutCoverage.textPages : Number(pdfInfo?.layoutTextPages || 0);
+  const visualPages = Number.isInteger(layoutCoverage?.visualPages)
+    ? layoutCoverage.visualPages : Number(pdfInfo?.visualPages || 0);
+  const parsedImageCount = Number.isInteger(layoutCoverage?.parsedImageCount)
+    ? layoutCoverage.parsedImageCount : Number(pdfInfo?.parsedImageCount || 0);
+  const requiredTextPages = pageCount <= 3 ? 1 : Math.max(3, Math.ceil(pageCount * 0.15));
+  const layoutReferenceCharacters = layoutBodyCharacters + layoutTableCharacters;
+  const layoutReferenceReliable = pageCount > 0
+    && layoutReferenceCharacters >= Math.max(600, pageCount * 80)
+    && layoutTextPages >= Math.min(pageCount, requiredTextPages);
+  const nativeReferenceReliable = pageCount > 0
+    && nativeCharacters >= Math.max(600, pageCount * 80)
+    && nativeTextPages >= Math.min(pageCount, requiredTextPages);
+
+  let referenceSource = null;
+  let referenceCharacters = 0;
+  let populatedTextPages = 0;
+  if (layoutReferenceReliable) {
+    referenceSource = 'layout-body-and-table-text';
+    referenceCharacters = layoutReferenceCharacters;
+    populatedTextPages = layoutTextPages;
+  } else if (nativeReferenceReliable) {
+    referenceSource = 'pdf-native-text';
+    referenceCharacters = nativeCharacters;
+    populatedTextPages = nativeTextPages;
+  }
+
+  const evidence = {
+    pageCount,
+    nativeCharacters,
+    nativeTextPages,
+    layoutBodyCharacters,
+    layoutTableCharacters,
+    layoutCaptionCharacters,
+    layoutTextPages,
+    visualPages,
+    parsedImageCount,
+    referenceSource,
+    referenceCharacters,
+    populatedTextPages
+  };
+
+  if (!referenceSource) {
+    return {
+      status: 'unknown',
+      extractedCharacters,
+      nativeCharacters,
+      pageCount,
+      referenceCharacters: 0,
+      ratio: null,
+      evidence,
+      warning: 'PDF 原生文本或版面角色文本不足以核验正文覆盖；可能是扫描件、图像页或解析文本层缺失，已保留解析结果，请对照原文检查'
+    };
+  }
+
+  const visualRatio = pageCount ? Math.max(visualPages / pageCount, parsedImageCount / pageCount) : 0;
+  const hardBlockRatio = referenceSource === 'layout-body-and-table-text' ? 0.025
+    : visualRatio >= 0.4 ? 0.01
+      : pageCount >= 10 ? 0.025 : 0.04;
+  const ratio = referenceCharacters ? extractedCharacters / referenceCharacters : null;
+  if (ratio < hardBlockRatio) {
+    return {
+      status: 'incomplete',
+      extractedCharacters,
+      nativeCharacters,
+      referenceCharacters,
+      ratio,
+      hardBlockRatio,
+      pageCount,
+      evidence,
+      warning: `PDF 有 ${pageCount} 页，${referenceSource}约 ${referenceCharacters} 个正文/表格字符分布在 ${populatedTextPages} 页，解析结果仅有 ${extractedCharacters} 个字符（${(ratio * 100).toFixed(1)}%）`
+    };
+  }
+  if (ratio < 0.30) {
+    return {
+      status: 'low-coverage',
+      extractedCharacters,
+      nativeCharacters,
+      referenceCharacters,
+      ratio,
+      hardBlockRatio,
+      pageCount,
+      evidence,
+      warning: `解析文本约覆盖可读正文基准的 ${(ratio * 100).toFixed(1)}%，未达到明确截断阻断阈值；复杂公式/图表或抽取差异可能影响比例，已保留结果，请对照原文检查`
+    };
+  }
+  return { status: 'ok', extractedCharacters, nativeCharacters, referenceCharacters, ratio, hardBlockRatio, pageCount, evidence };
+}
+
+async function inspectPdfMetadata(pdfPath, signal, rendererOverride = null) {
+  let renderer = rendererOverride;
+  const ownsRenderer = !renderer;
+  try {
+    renderer ||= require('./pdf-region').createPdfRegionRenderer(pdfPath, { signal });
+    return await renderer.inspect();
+  } catch (rendererError) {
+    if (signal?.cancelled) throw rendererError;
+
+    const bytes = await fs.promises.readFile(pdfPath);
+    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    let loadingTask;
+    let document;
+    try {
+      loadingTask = getDocument({
+        data: new Uint8Array(bytes),
+        isEvalSupported: false,
+        useSystemFonts: true,
+        disableAutoFetch: true,
+        disableStream: true,
+        disableRange: true,
+        verbosity: 0
+      });
+      document = await loadingTask.promise;
+      const pages = [];
+      for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber += 1) {
+        if (signal?.cancelled) throw new CancelledError();
+        const page = await document.getPage(pageNumber);
+        try {
+          const text = await page.getTextContent({ includeMarkedContent: false });
+          pages.push({
+            pageIndex: pageNumber - 1,
+            nativeText: (text.items || []).filter(item => typeof item.str === 'string').map(item => item.str).join(' ')
+          });
+        } finally {
+          try { page.cleanup(); } catch {                                                      }
+        }
+      }
+      return { pageCount: document.numPages, pages, source: 'pdfjs-node' };
+    } finally {
+      if (document) await document.destroy();
+      else if (loadingTask) await loadingTask.destroy();
+    }
+  } finally {
+    if (ownsRenderer) await renderer?.dispose();
+  }
+}
+
 async function parse({ pdfPath, workDir, parserConfig, onProgress, signal }) {
   if (signal?.cancelled) throw new CancelledError();
   await validatePdfInput(pdfPath);
   await fs.promises.mkdir(workDir, { recursive: true });
 
-  // 只认 local / cloud；老配置里的 cloud-free 一律按 cloud 处理
-  const mode = parserConfig.mode === 'local' ? 'local' : 'cloud';
+  const mode = 'cloud';
   const started = Date.now();
 
-  let result;
-  if (mode === 'local') {
-    result = await parseLocal(pdfPath, path.join(workDir, 'mineru-out'), parserConfig, onProgress, signal);
-  } else {
-    result = await parseCloud(pdfPath, workDir, parserConfig, onProgress, signal);
+  let result = await parseCloud(pdfPath, workDir, parserConfig, onProgress, signal);
+
+  let pdfRenderer = null;
+  try {
+  onProgress({ stage: 'parse', message: '对照 PDF 原生文本与版面角色，检查解析正文覆盖…' });
+  const layoutCoverage = summarizeLayoutCoverage(result.layoutEntries || []);
+  let coverage;
+  try {
+    pdfRenderer = require('./pdf-region').createPdfRegionRenderer(pdfPath, { signal });
+    const pdfInfo = await inspectPdfMetadata(pdfPath, signal, pdfRenderer);
+    coverage = assessParseCoverage(result.markdown, pdfInfo, {
+      ...layoutCoverage,
+      parsedImageCount: Array.isArray(result.images) ? result.images.length : 0
+    });
+  } catch (error) {
+    if (signal?.cancelled) throw new CancelledError();
+    coverage = assessParseCoverage(result.markdown, {
+      pageCount: layoutCoverage.pageCount,
+      nativeCharacters: 0,
+      nativeTextPages: 0
+    }, {
+      ...layoutCoverage,
+      parsedImageCount: Array.isArray(result.images) ? result.images.length : 0
+    });
+    if (coverage.status === 'unknown') {
+      coverage.warning = '暂时无法读取 PDF 原生文本层；覆盖比例未知，已保留解析结果，请对照原文检查';
+    }
+  }
+  const malformedText = hasBrokenFrontMatter(result.markdown) || hasBrokenBodyText(result.markdown);
+  if (mode === 'cloud' && !parserConfig.isOcr && (malformedText || coverage?.status === 'incomplete')) {
+    onProgress({ stage: 'parse', message: coverage?.status === 'incomplete'
+      ? '解析文本明显少于 PDF 原生文本，正在使用 OCR 重新解析…'
+      : '检测到 PDF 文本层结构异常，自动使用 OCR 重新解析…' });
+    const candidate = await parseCloud(pdfPath, workDir, { ...parserConfig, isOcr: true }, onProgress, signal);
+    const verifiedCandidateCoverage = assessParseCoverage(
+      candidate.markdown,
+      coverage.evidence,
+      summarizeLayoutCoverage(candidate.layoutEntries || [])
+    );
+    if (hasBrokenFrontMatter(candidate.markdown) || hasBrokenBodyText(candidate.markdown) || !candidate.markdown?.trim()
+      || candidate.markdown.length < result.markdown.length * 0.5 || verifiedCandidateCoverage?.status === 'incomplete') {
+      throw new Error('OCR 重试后解析结构仍异常，已停止生成可能缺失内容的译文');
+    }
+    result = candidate;
+    result.meta ||= {};
+    result.meta.ocrFallbackApplied = true;
+    coverage = verifiedCandidateCoverage;
+  } else if (coverage?.status === 'incomplete') {
+    throw new Error('解析结果明显缺少 PDF 正文，已停止生成可能不完整的译文');
+  }
+  if (['unknown', 'low-coverage'].includes(coverage?.status) && coverage.warning) {
+    result.meta ||= {};
+    result.meta.qualityWarnings = [...(result.meta.qualityWarnings || []), coverage.warning];
+    onProgress({ stage: 'parse', message: coverage.warning });
+  }
+  result.meta ||= {};
+  result.meta.parseCoverage = {
+    status: coverage.status,
+    pageCount: coverage.evidence.pageCount,
+    extractedCharacters: coverage.extractedCharacters,
+    referenceCharacters: coverage.referenceCharacters,
+    ratio: coverage.ratio,
+    referenceSource: coverage.evidence.referenceSource,
+    nativeCharacters: coverage.evidence.nativeCharacters,
+    layoutBodyCharacters: coverage.evidence.layoutBodyCharacters,
+    layoutTableCharacters: coverage.evidence.layoutTableCharacters,
+    visualPages: coverage.evidence.visualPages,
+    parsedImageCount: coverage.evidence.parsedImageCount
+  };
+  if (mode === 'cloud' && !parserConfig.isOcr && !result.meta.ocrFallbackApplied && hasSuspiciousMathScripts(result.markdown)) {
+    onProgress({ stage: 'parse', message: '检测到疑似公式解析噪声，使用 OCR 复核…' });
+    const candidate = await parseCloud(pdfPath, workDir, { ...parserConfig, isOcr: true }, onProgress, signal);
+    if (!hasBrokenFrontMatter(candidate.markdown) && !hasBrokenBodyText(candidate.markdown) && !hasSuspiciousMathScripts(candidate.markdown) && candidate.markdown?.length >= result.markdown.length * 0.5
+      && countUnrenderedMath(candidate.markdown) <= countUnrenderedMath(result.markdown)) {
+      result = candidate;
+      result.meta ||= {};
+      result.meta.ocrFallbackApplied = true;
+      result.meta.mathOcrFallbackApplied = true;
+    } else {
+      result.meta ||= {};
+      const warning = '公式包含疑似解析噪声，OCR 未能确认改善，请对照原文检查';
+      result.meta.qualityWarnings = [...(result.meta.qualityWarnings || []), warning];
+      onProgress({ stage: 'parse', message: warning });
+    }
   }
 
   if (!result.markdown || !result.markdown.trim()) {
     throw new Error('解析结果为空，可能是扫描件需要开启 OCR，或 PDF 内容异常');
   }
+  await recoverFigures(result, result.layoutEntries || [], signal, onProgress, pdfPath, pdfRenderer);
+  delete result.layoutEntries;
 
-  // 图片落盘，保持 Markdown 里的 images/xxx 相对路径可解析
   if (result.images.length) {
     const imgDir = path.join(workDir, 'parsed', 'images');
     await fs.promises.mkdir(imgDir, { recursive: true });
@@ -628,23 +729,78 @@ async function parse({ pdfPath, workDir, parserConfig, onProgress, signal }) {
   result.meta.elapsedMs = Date.now() - started;
   result.meta.imageCount = result.images.length;
   return result;
+  } finally {
+    await pdfRenderer?.dispose();
+  }
 }
 
-/**
- * 测试 MinerU 连接状态（0 额度消耗，不产生任何解析费用）
- * cloud 模式：探针探测 Token 鉴权与网络连通性
- * local 模式：探测本地 mineru / magic-pdf 命令行是否可用
- * @returns {Promise<{ ok: boolean, reason?: string }>}
- */
+async function recoverFigures(result, entries, signal, onProgress = () => {}, pdfPath, pdfRendererOverride = null) {
+  result.markdown = require('./markdown').normalizeTableCaptionOrder(result.markdown);
+  result.meta ||= {};
+  result.meta.qualityWarnings = (result.meta.qualityWarnings || []).filter(warning => !/^有 \d+ 处公式无法确认排版/.test(warning));
+  const mathWarnings = countUnrenderedMath(result.markdown);
+  if (mathWarnings) result.meta.qualityWarnings.push(`有 ${mathWarnings} 处公式无法确认排版，已保留公式原文，请对照原文检查`);
+  if (result.meta?.figureLayoutVersion === 2) return result;
+  const ownsPdfRenderer = !pdfRendererOverride && !!pdfPath;
+  const pdfRenderer = pdfRendererOverride || (pdfPath ? require('./pdf-region').createPdfRegionRenderer(pdfPath, { signal }) : null);
+  let recovered;
+  try {
+    recovered = await require('./figure-layout').recoverFigureLayout(result, entries, {
+      renderSvg: (...args) => require('./docx').renderSvgImage(...args),
+      renderPdfRegion: pdfRenderer ? request => pdfRenderer.render(request) : undefined,
+      signal
+    });
+  } finally { if (ownsPdfRenderer) await pdfRenderer?.dispose(); }
+  if (signal?.cancelled) throw new CancelledError();
+  result.markdown = recovered.markdown;
+  result.images = recovered.images;
+  result.meta = { ...result.meta, figureLayoutVersion: 2, figureRepairs: recovered.repairedGroups, figureWarnings: recovered.warnings };
+  result.meta.qualityWarnings = (result.meta.qualityWarnings || []).filter(warning => !/^有 \d+ 处组图布局无法自动确认/.test(warning));
+  const unresolved = recovered.warnings.filter(warning => !/Parsed Markdown or image assets are unavailable/i.test(warning));
+  if (unresolved.length) result.meta.qualityWarnings = [...result.meta.qualityWarnings,
+    `有 ${unresolved.length} 处组图布局无法自动确认，已保留原图，请对照原文检查`];
+  if (recovered.repairedGroups.length) onProgress({ stage: 'parse', message: `已恢复 ${recovered.repairedGroups.length} 处组合图结构` });
+  return result;
+}
+
+function countUnrenderedMath(markdown) {
+  const text = String(markdown || '').replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, '');
+  const formulas = text.match(/(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<!\\)(?<!\$)\$(?!\$)[^$\n]+(?<!\\)\$(?!\$)/g) || [];
+  const { renderMath } = require('./markdown');
+  return formulas.filter(formula => {
+    const display = formula.startsWith('$$');
+    const tex = formula.slice(display ? 2 : 1, display ? -2 : -1);
+    if (!tex.trim()) return false;
+    const rendered = renderMath(tex, display);
+    return /class="(?:math-source|katex-error)/.test(rendered);
+  }).length;
+}
+
+function hasBrokenFrontMatter(markdown) {
+  for (const block of String(markdown || '').split(/\n\s*\n/).slice(0, 20)) {
+    const heading = block.replace(/^#+\s*/, '').replace(/\s/g, '').toLowerCase();
+    if (/^(?:\d+\.)?(?:abstract|summary|introduction|background|摘要|引言)$/.test(heading)) break;
+    const scripts = [...block.matchAll(/<(sup|sub)\b[^>]*>([\s\S]*?)<\/\1>/gi)];
+    if (scripts.filter(match => /[A-Za-z]{3,}/.test(match[2].replace(/<[^>]*>/g, ''))).length >= 8) return true;
+  }
+  return false;
+}
+
+function hasSuspiciousMathScripts(markdown) {
+  const text = String(markdown || '').replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[ \t]*$/gm, '');
+  return /\^\s*\{\s*\d+\s*\^\s*\{\s*\\circ\s*\}\s*\}/.test(text)
+    || [...text.matchAll(/(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<!\\)\$[^$\n]+(?<!\\)\$/g)]
+      .some(match => /(?:\\(?:qquad|quad)\s*){24}|(?:\\\s+u\s*){24}|\\(mathrm|text|mathbf|mathit)\s*\{\s*([-–—−+.,])\s*\}(?:\s*\\\1\s*\{\s*\2\s*\}){23,}/.test(match[0]));
+}
+
+function hasBrokenBodyText(markdown) {
+  const text = String(markdown || '').replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[ \t]*$/gm, '')
+    .replace(/(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<!\\)\$[^$\n]+(?<!\\)\$/g, '');
+  return /(?:\b[a-z]\b[ \t]+){11}\b[a-z]\b/.test(text);
+}
+
 async function checkParserConnectivity(parserConfig) {
   const cfg = parserConfig || {};
-  const mode = cfg.mode === 'local' ? 'local' : 'cloud';
-
-  if (mode === 'local') {
-    const cli = await detectLocalMinerUAsync();
-    return { ok: cli.found, reason: cli.found ? cli.version : '未找到本地命令' };
-  }
-
   const token = (cfg.mineruToken || '').trim();
   if (!token) {
     return { ok: false, reason: 'unconfigured' };
@@ -653,8 +809,7 @@ async function checkParserConnectivity(parserConfig) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 3500);
   try {
-    // 使用真实的“查询批次结果”路由和固定不存在的 UUID：不创建任务、不消耗额度，
-    // 但能验证 Token 与 MinerU 网关。旧的 check-probe 并不是公开 API 路由。
+
     const res = await fetch(`${MINERU_HOST}/api/v4/extract-results/batch/00000000-0000-4000-8000-000000000000`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
@@ -662,7 +817,6 @@ async function checkParserConnectivity(parserConfig) {
     });
     clearTimeout(timer);
 
-    // MinerU 在 token 有效时返回 200（任务不存在 code: -60012），未授权时返回 401
     if (res.ok) {
       return { ok: true };
     }
@@ -675,4 +829,4 @@ async function checkParserConnectivity(parserConfig) {
   }
 }
 
-module.exports = { parse, detectLocalMinerU, detectLocalMinerUAsync, checkParserConnectivity, safeArchiveEntryName };
+module.exports = { parse, attachImageLayout, recoverFigures, countUnrenderedMath, checkParserConnectivity, safeArchiveEntryName, hasBrokenFrontMatter, hasBrokenBodyText, hasSuspiciousMathScripts, meaningfulTextCharacterCount, assessParseCoverage, inspectPdfMetadata };
